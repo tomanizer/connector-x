@@ -1,0 +1,67 @@
+name: connector-rust-ci
+on:
+  pull_request:
+    branches: [main, prerelease, m1/staging]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [stable, pinned, python, audit]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.target == 'stable' && 'stable' || '1.100.1' }}
+          components: rustfmt, clippy
+      - run: |
+          rustc -Vv
+          sudo apt-get update
+          sudo apt-get install -y unixodbc-dev libkrb5-dev libclang-dev pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
+      - if: matrix.target == 'pinned'
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path connectorx-python/Cargo.toml -- --check
+          cargo check --locked -p connectorx --no-default-features --features "src_sqlite dst_arrow fptr"
+          cargo test --locked -p connectorx --features "src_sqlite dst_arrow" --lib
+      - if: matrix.target == 'stable'
+        run: |
+          cargo +stable check --locked --features dst_polars
+          cargo +stable build --locked --features all
+          cargo +stable doc --locked --no-deps --features all
+      - if: matrix.target == 'python'
+        run: cargo build --locked --manifest-path connectorx-python/Cargo.toml
+      - if: matrix.target == 'audit'
+        run: |
+          cargo install cargo-audit --locked
+          cargo tree --locked --features all --duplicates
+          cargo tree --locked --manifest-path connectorx-python/Cargo.toml --duplicates
+          failed=0
+          for lock in Cargo.lock connectorx-python/Cargo.lock; do
+            cargo audit --file "$lock" || failed=1
+          done
+          exit "$failed"
+
+  connector-rust:
+    name: connector-rust (ubuntu-latest)
+    needs: [build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }}" = success
