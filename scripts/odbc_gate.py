@@ -15,7 +15,8 @@ def run(target, features, minimum, live):
                "--features", features, "--test", target, "--", "--nocapture", "--test-threads=1"]
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
-    matches = SUMMARY.findall(result.stdout)
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    matches = SUMMARY.findall(output)
     counts = tuple(map(int, matches[0])) if len(matches) == 1 else (0,) * 5
     passed, failed, ignored, measured, filtered = counts
     skipped = result.stdout.count("CONNECTORX_SKIP:")
@@ -26,8 +27,14 @@ def run(target, features, minimum, live):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
             print(line, file=out)
     if result.returncode or failed or ignored or measured or filtered or passed < minimum or (live and skipped):
-        for name in re.findall(r"^(?:test )?((?:test_)[\w:]+)(?: \.\.\. .*FAILED)?$", result.stdout, re.M):
+        for name in re.findall(r"^\s*(test_[a-z0-9_]+)\s*$", output, re.M):
             print("Failed test", name)
+        for path in re.findall(r"panicked at ((?:connectorx/)?(?:tests|src)/[a-z0-9_/]+\.rs:\d+:\d+)", output):
+            print("Assertion site", path)
+        for tag in ("SQLGetData", "unsupported", "timeout", "truncated", "precision",
+                    "invalid", "NoTotal", "HYT00", "HY000", "22003", "22001"):
+            if any(tag in line for line in output.splitlines() if "Err" in line):
+                print("Diagnostic category", tag)
         raise SystemExit("ODBC coverage incomplete")
 
 
