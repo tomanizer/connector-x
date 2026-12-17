@@ -81,7 +81,7 @@ jobs:
           cargo clippy --locked -p connectorx --no-default-features --features "$features"
           cargo test --locked -p connectorx --no-default-features --features "$features" --lib --test test_odbc_route_compare
       - name: PostgreSQL via psqlODBC
-        run: python3 scripts/odbc_gate.py odbc live
+        run: RAYON_NUM_THREADS=1 python3 scripts/odbc_gate.py odbc live
 
   python-consumers:
     runs-on: ubuntu-latest

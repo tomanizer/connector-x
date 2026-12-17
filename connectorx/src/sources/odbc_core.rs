@@ -5804,7 +5804,7 @@ where
         };
 
         self.worker = Some(thread::spawn(move || {
-            let result = plan.queries.par_iter().try_for_each(|query| {
+            let fetch = |query: &String| {
                 if plan.cancelled.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -5824,7 +5824,21 @@ where
                     |batch| Ok(send_stream_message(&sender, &plan.cancelled, Ok(batch))),
                     || plan.cancelled.load(Ordering::Acquire),
                 )
-            });
+            };
+            // A backpressured reader must never occupy the shared Rayon pool.
+            let workers = plan
+                .queries
+                .len()
+                .min(plan.connection_limiter.max_connections);
+            let result = if workers <= 1 {
+                plan.queries.iter().try_for_each(fetch)
+            } else {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .map_err(|err| E::from(anyhow!(err)))
+                    .and_then(|pool| pool.install(|| plan.queries.par_iter().try_for_each(fetch)))
+            };
             if let Err(error) = result {
                 plan.cancelled.store(true, Ordering::Release);
                 let _ = sender.send(Err(ConnectorXError::Other(anyhow!(
