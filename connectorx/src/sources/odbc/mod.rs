@@ -421,7 +421,7 @@ impl OdbcTypePolicy for OdbcTypeSystem {
                 max_bytes: max_str_len,
             },
             OdbcTypeSystem::Date(_) => BufferDesc::Date { nullable },
-            OdbcTypeSystem::Time(_) => BufferDesc::Time { nullable },
+            OdbcTypeSystem::Time(_) => BufferDesc::Text { max_str_len: 32 },
             OdbcTypeSystem::Timestamp(_) => BufferDesc::Timestamp { nullable },
         }
     }

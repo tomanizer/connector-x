@@ -28,8 +28,6 @@ use crate::sources::sybase::{
     fetch_i64_pair as sybase_fetch_i64_pair, sybase_conn_string, sybase_execution_options,
     SybaseOptions,
 };
-#[cfg(any(feature = "src_db2", feature = "src_odbc"))]
-use sqlparser::dialect::GenericDialect;
 use std::convert::TryFrom;
 #[cfg(feature = "src_clickhouse")]
 use std::sync::Arc;
@@ -84,7 +82,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 #[cfg(feature = "src_clickhouse")]
 use sqlparser::dialect::ClickHouseDialect;
-#[cfg(any(feature = "src_mssql_common", feature = "src_sybase"))]
+#[cfg(feature = "src_mssql_common")]
 use sqlparser::dialect::MsSqlDialect;
 #[cfg(feature = "src_mysql")]
 use sqlparser::dialect::MySqlDialect;
@@ -142,7 +140,7 @@ impl PartitionQuery {
         }
     }
 
-    /// Queries to run before the partition range lookup. Only MySQL and Postgres use them.
+    /// Queries to run before the partition range lookup. Used by PostgreSQL, MySQL and ODBC sources.
     pub fn with_pre_execution_queries(mut self, pre_execution_queries: Option<&[String]>) -> Self {
         self.pre_execution_queries = pre_execution_queries.map(|s| s.to_vec());
         self
@@ -243,7 +241,7 @@ pub fn get_col_range(source_conn: &SourceConn, query: &str, col: &str) -> OutRes
     get_col_range_with_pre_queries(source_conn, query, col, None)
 }
 
-/// Like `get_col_range`, but runs `pre_execution_queries` first (MySQL and Postgres only).
+/// Like `get_col_range`, but runs `pre_execution_queries` first.
 pub fn get_col_range_with_pre_queries(
     source_conn: &SourceConn,
     query: &str,
@@ -332,17 +330,29 @@ pub fn get_part_query(
             single_col_partition_query(query, col, lower, upper, &MsSqlDialect {})?
         }
         #[cfg(feature = "src_sybase")]
-        SourceType::Sybase => {
-            single_col_partition_query(query, col, lower, upper, &MsSqlDialect {})?
-        }
+        SourceType::Sybase => crate::sql_odbc::single_col_partition_query(
+            query,
+            col,
+            lower,
+            upper,
+            &crate::sql_odbc::OdbcSqlDialect::Sybase,
+        )?,
         #[cfg(feature = "src_db2")]
-        SourceType::Db2 => {
-            single_col_partition_query(query, col, lower, upper, &GenericDialect {})?
-        }
+        SourceType::Db2 => crate::sql_odbc::single_col_partition_query(
+            query,
+            col,
+            lower,
+            upper,
+            &crate::sql_odbc::OdbcSqlDialect::Db2,
+        )?,
         #[cfg(feature = "src_odbc")]
-        SourceType::Odbc => {
-            single_col_partition_query(query, col, lower, upper, &GenericDialect {})?
-        }
+        SourceType::Odbc => crate::sql_odbc::single_col_partition_query(
+            query,
+            col,
+            lower,
+            upper,
+            &crate::sql_odbc::OdbcSqlDialect::Generic,
+        )?,
         #[cfg(feature = "src_oracle")]
         SourceType::Oracle => {
             single_col_partition_query(query, col, lower, upper, &OracleDialect {})?
@@ -697,7 +707,11 @@ fn sybase_get_partition_range(
 ) -> (i64, i64) {
     let execution_options = sybase_execution_options(conn.as_str(), SybaseOptions::from_env())?;
     let conn = sybase_conn_string(conn.as_str())?;
-    let range_query = get_partition_range_query(query, col, &MsSqlDialect {})?;
+    let range_query = crate::sql_odbc::get_partition_range_query(
+        query,
+        col,
+        &crate::sql_odbc::OdbcSqlDialect::Sybase,
+    )?;
     sybase_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
 }
 
@@ -711,7 +725,11 @@ fn db2_get_partition_range(
 ) -> (i64, i64) {
     let execution_options = db2_execution_options(conn.as_str(), Db2Options::from_env())?;
     let conn = db2_conn_string(conn.as_str())?;
-    let range_query = get_partition_range_query(query, col, &GenericDialect {})?;
+    let range_query = crate::sql_odbc::get_partition_range_query(
+        query,
+        col,
+        &crate::sql_odbc::OdbcSqlDialect::Db2,
+    )?;
     db2_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
 }
 
@@ -725,7 +743,11 @@ fn odbc_get_partition_range(
 ) -> (i64, i64) {
     let execution_options = odbc_execution_options(conn.as_str(), OdbcOptions::from_env())?;
     let conn = odbc_conn_string(conn.as_str())?;
-    let range_query = get_partition_range_query(query, col, &GenericDialect {})?;
+    let range_query = crate::sql_odbc::get_partition_range_query(
+        query,
+        col,
+        &crate::sql_odbc::OdbcSqlDialect::Generic,
+    )?;
     odbc_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
 }
 

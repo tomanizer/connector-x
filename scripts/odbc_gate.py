@@ -26,14 +26,14 @@ def run(target, features, minimum, live):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
             print(line, file=out)
     if result.returncode or failed or ignored or measured or filtered or passed < minimum or (live and skipped):
-        for name in re.findall(r"^test ([\w:]+) \.\.\. .*FAILED$", result.stdout, re.M):
+        for name in re.findall(r"^(?:test )?((?:test_)[\w:]+)(?: \.\.\. .*FAILED)?$", result.stdout, re.M):
             print("Failed test", name)
         raise SystemExit("ODBC coverage incomplete")
 
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    minimum = {"odbc": 21, "db2": 20, "sybase": 27}[backend]
+    minimum = {"odbc": 22, "db2": 21, "sybase": 29}[backend]
     live = mode == "live"
     if mode not in ("live", "offline"):
         raise SystemExit("expected live or offline")

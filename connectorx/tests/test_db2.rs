@@ -15,10 +15,12 @@ use connectorx::{
     partition::{partition, PartitionQuery},
     prelude::*,
     sources::db2::{db2_conn_string, Db2Options, Db2Source},
-    sql::{count_query, get_partition_range_query, single_col_partition_query, CXQuery},
+    sql::CXQuery,
+    sql_odbc::{
+        count_query, get_partition_range_query, single_col_partition_query, OdbcSqlDialect,
+    },
     transports::Db2ArrowTransport,
 };
-use sqlparser::dialect::GenericDialect;
 
 mod test_db;
 
@@ -714,31 +716,33 @@ fn test_db2_partition_query() {
 fn test_db2_query_wrapping_sql_shapes() {
     let query = db2_partition_edge_query();
 
-    let count_sql = count_query(&query, &GenericDialect {}).unwrap().to_string();
+    let count_sql = count_query(&query, &OdbcSqlDialect::Db2)
+        .unwrap()
+        .to_string();
     assert!(count_sql.contains("SELECT count(*) FROM ("));
     assert!(count_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
     assert!(count_sql.contains("\"TradeId\""));
     assert!(count_sql.contains("\"select\""));
     assert!(count_sql.contains("date('2026-05-08')"));
     assert!(count_sql.contains("timestamp('2026-05-08 00:00:00')"));
-    assert!(count_sql.contains("ORDER BY TRADE_ID"));
-    assert!(count_sql.contains("FETCH FIRST 4 ROWS ONLY"));
+    assert!(count_sql.contains("order by trade_id"));
+    assert!(count_sql.contains("fetch first 4 rows only"));
 
     let range_sql =
-        get_partition_range_query(query.as_str(), "TRADE_ID", &GenericDialect {}).unwrap();
+        get_partition_range_query(query.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap();
     assert!(range_sql.contains("SELECT min(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(range_sql.contains("max(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(range_sql.contains("FROM ("));
     assert!(range_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
-    assert!(range_sql.contains("ORDER BY TRADE_ID"));
-    assert!(range_sql.contains("FETCH FIRST 4 ROWS ONLY"));
+    assert!(range_sql.contains("order by trade_id"));
+    assert!(range_sql.contains("fetch first 4 rows only"));
 
     let part_sql =
-        single_col_partition_query(query.as_str(), "TRADE_ID", 1, 3, &GenericDialect {}).unwrap();
+        single_col_partition_query(query.as_str(), "TRADE_ID", 1, 3, &OdbcSqlDialect::Db2).unwrap();
     assert!(part_sql.contains("SELECT * FROM ("));
     assert!(part_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
-    assert!(part_sql.contains("ORDER BY TRADE_ID"));
-    assert!(part_sql.contains("FETCH FIRST 4 ROWS ONLY"));
+    assert!(part_sql.contains("order by trade_id"));
+    assert!(part_sql.contains("fetch first 4 rows only"));
     assert!(part_sql.contains("1 <= CXTMPTAB_PART.TRADE_ID"));
     assert!(part_sql.contains("CXTMPTAB_PART.TRADE_ID < 3"));
 
@@ -748,21 +752,26 @@ fn test_db2_query_wrapping_sql_shapes() {
          order by TRADE_ID \
          offset 1 rows",
     );
-    let offset_part_sql =
-        single_col_partition_query(offset_query.as_str(), "TRADE_ID", 1, 3, &GenericDialect {})
-            .unwrap();
-    assert!(offset_part_sql.contains("ORDER BY TRADE_ID"));
-    assert!(offset_part_sql.contains("OFFSET 1 ROWS"));
+    let offset_part_sql = single_col_partition_query(
+        offset_query.as_str(),
+        "TRADE_ID",
+        1,
+        3,
+        &OdbcSqlDialect::Db2,
+    )
+    .unwrap();
+    assert!(offset_part_sql.contains("order by trade_id"));
+    assert!(offset_part_sql.contains("offset 1 rows"));
 
     let cte = db2_cte_partition_edge_query();
-    let cte_count = count_query(&cte, &GenericDialect {}).unwrap().to_string();
-    assert!(cte_count.contains("WITH q AS"));
+    let cte_count = count_query(&cte, &OdbcSqlDialect::Db2).unwrap().to_string();
+    assert!(cte_count.contains("with q as"));
     assert!(cte_count.contains("SELECT count(*) FROM ("));
     assert!(cte_count.contains("RISK_SCHEMA.RISK_RESULTS"));
 
     let cte_range =
-        get_partition_range_query(cte.as_str(), "TRADE_ID", &GenericDialect {}).unwrap();
-    assert!(cte_range.contains("WITH q AS"));
+        get_partition_range_query(cte.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap();
+    assert!(cte_range.contains("with q as"));
     assert!(cte_range.contains("SELECT min(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(cte_range.contains("FROM ("));
 }
@@ -780,12 +789,12 @@ fn test_db2_testcontainer_query_wrapping_count_range_and_partition() {
     let source_conn = parse_source(&conn, None).unwrap();
     let query = db2_partition_edge_query();
 
-    let count = count_query(&query, &GenericDialect {}).unwrap();
+    let count = count_query(&query, &OdbcSqlDialect::Db2).unwrap();
     let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
     assert_single_i64(destination.arrow().unwrap(), 4);
 
     let range = CXQuery::naked(
-        get_partition_range_query(query.as_str(), "TRADE_ID", &GenericDialect {}).unwrap(),
+        get_partition_range_query(query.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap(),
     );
     let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
     let mut batches = destination.arrow().unwrap();
@@ -834,7 +843,7 @@ fn test_db2_testcontainer_query_wrapping_cte_partition() {
     let source_conn = parse_source(&conn, None).unwrap();
     let query = db2_cte_partition_edge_query();
 
-    let count = count_query(&query, &GenericDialect {}).unwrap();
+    let count = count_query(&query, &OdbcSqlDialect::Db2).unwrap();
     let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
     assert_single_i64(destination.arrow().unwrap(), 4);
 
@@ -998,4 +1007,32 @@ fn test_db2_fast_path_decimal_precision_and_scale() {
         .downcast_ref::<Decimal128Array>()
         .unwrap();
     assert_eq!(n15_2.value(0), 9_999); // 99.99 * 10^2
+}
+
+#[test]
+fn test_db2_wide_decimal_table_and_stream() {
+    if !use_db2_testcontainer() {
+        test_db::skip("wide decimal needs the seeded db2 fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::db2_odbc_url(), None).unwrap();
+    let queries=[CXQuery::naked("select cast(-1234567890123456789012345.123456 as decimal(31,6)) as amount from sysibm.sysdummy1")];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (31, 6));
+    assert!(!amount.is_null(0));
+    assert_eq!(amount.value(0), -1234567890123456789012345123456_i128);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
 }

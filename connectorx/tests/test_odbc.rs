@@ -711,3 +711,37 @@ fn missing_driver_fails_before_first_batch() {
     assert!(get_arrow(&conn, None, &queries, None).is_err());
     assert!(new_record_batch_iter(&conn, None, &queries, 1, None).is_err());
 }
+
+#[test]
+fn test_odbc_wide_decimal_table_and_stream() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("wide decimal needs the seeded postgres fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::postgres_odbc_url(), None).unwrap();
+    let queries=[CXQuery::naked("select cast(99999999999999999999999999999999999999 as decimal(38,0)) as amount, TIME '03:04:05.123456' as clock_value")];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (38, 0));
+    assert!(!amount.is_null(0));
+    assert_eq!(amount.value(0), 99999999999999999999999999999999999999_i128);
+    let clock = table[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Time64MicrosecondArray>()
+        .unwrap();
+    assert_eq!(clock.value(0), 11_045_123_456);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
+}
