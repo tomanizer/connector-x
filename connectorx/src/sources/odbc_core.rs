@@ -458,7 +458,6 @@ pub(crate) struct OdbcSourceState<TS, E> {
     pub(crate) queries: Vec<CXQuery<String>>,
     pub(crate) names: Vec<String>,
     pub(crate) schema: Vec<TS>,
-    pub(crate) column_buffer_max_lens: Vec<usize>,
     pub(crate) batch_size: usize,
     pub(crate) max_str_len: usize,
     pub(crate) connection_limiter: Arc<OdbcConnectionLimiter>,
@@ -487,7 +486,6 @@ where
             queries: vec![],
             names: vec![],
             schema: vec![],
-            column_buffer_max_lens: vec![],
             batch_size,
             max_str_len,
             connection_limiter: runtime_options.connection_limiter,
@@ -518,7 +516,7 @@ where
         }
 
         let first_query = self.queries[0].to_string();
-        let (names, schema, column_buffer_max_lens) = fetch_metadata::<TS, E, _>(
+        let metadata = fetch_metadata_with_data_types::<TS, E, _>(
             TS::source_name(),
             &self.conn,
             &first_query,
@@ -528,9 +526,8 @@ where
             None,
             map_type,
         )?;
-        self.names = names;
-        self.schema = schema;
-        self.column_buffer_max_lens = column_buffer_max_lens;
+        self.names = metadata.names;
+        self.schema = metadata.schema;
         Ok(())
     }
 
@@ -564,7 +561,7 @@ where
                     query,
                     &self.names,
                     &self.schema,
-                    &self.column_buffer_max_lens,
+                    self.max_str_len,
                     self.batch_size,
                     Arc::clone(&self.connection_limiter),
                     self.execution_options,
@@ -582,7 +579,7 @@ pub(crate) struct OdbcSourcePartition<TS, E> {
     query: CXQuery<String>,
     names: Arc<[String]>,
     schema: Arc<[TS]>,
-    column_buffer_max_lens: Vec<usize>,
+    max_str_len: usize,
     nrows: usize,
     ncols: usize,
     batch_size: usize,
@@ -604,7 +601,7 @@ where
         query: &CXQuery<String>,
         names: &[String],
         schema: &[TS],
-        column_buffer_max_lens: &[usize],
+        max_str_len: usize,
         batch_size: usize,
         connection_limiter: Arc<OdbcConnectionLimiter>,
         execution_options: OdbcExecutionOptions,
@@ -617,7 +614,7 @@ where
             query: query.clone(),
             names: names.to_vec().into(),
             schema: schema.to_vec().into(),
-            column_buffer_max_lens: column_buffer_max_lens.to_vec(),
+            max_str_len,
             nrows: 0,
             ncols: schema.len(),
             batch_size,
@@ -657,16 +654,23 @@ where
 
     fn parser(&mut self) -> Result<Self::Parser<'_>, Self::Error> {
         let connection_permit = self.connection_limiter.acquire();
-        let cursor = execute_query::<E>(
+        let mut cursor = execute_query::<E>(
             TS::source_name(),
             &self.conn,
             self.query.as_str(),
             self.execution_options,
         )?;
+        if cursor.num_result_cols()? as usize != self.schema.len() {
+            return Err(anyhow!("ODBC partition column count changed").into());
+        }
+        let mut widths = Vec::with_capacity(self.schema.len());
+        for (i, ty) in self.schema.iter().enumerate() {
+            widths.push(ty.buffer_max_len(cursor.col_data_type((i + 1) as u16)?, self.max_str_len));
+        }
         let batch_size = bounded_batch_size(
             TS::source_name(),
             &self.schema,
-            &self.column_buffer_max_lens,
+            &widths,
             &self.names,
             self.batch_size,
         )?;
@@ -674,7 +678,7 @@ where
             batch_size,
             self.schema
                 .iter()
-                .zip(&self.column_buffer_max_lens)
+                .zip(&widths)
                 .map(|(ty, max_len)| ty.buffer_desc(*max_len)),
         )?;
         let cursor = cursor.bind_buffer(buffer)?;
@@ -1717,38 +1721,6 @@ where
     E: OdbcCoreError,
 {
     Ok(environment()?)
-}
-
-pub(crate) fn fetch_metadata<T, E, F>(
-    source_name: &'static str,
-    conn: &str,
-    query: &str,
-    default_max_len: usize,
-    connection_limiter: &Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-    pre_execution_queries: Option<&[String]>,
-    map_type: F,
-) -> Result<(Vec<String>, Vec<T>, Vec<usize>), E>
-where
-    E: OdbcCoreError,
-    T: OdbcTypePolicy,
-    F: Fn(DataType, Nullability, &str) -> Result<T, E>,
-{
-    let metadata = fetch_metadata_with_data_types(
-        source_name,
-        conn,
-        query,
-        default_max_len,
-        connection_limiter,
-        execution_options,
-        pre_execution_queries,
-        map_type,
-    )?;
-    Ok((
-        metadata.names,
-        metadata.schema,
-        metadata.column_buffer_max_lens,
-    ))
 }
 
 pub(crate) struct OdbcMetadata<T> {
@@ -2799,10 +2771,9 @@ mod tests {
             conn: String::new(),
             queries: Vec::new(),
             cancelled,
-            names: Arc::from(Vec::<String>::new().into_boxed_slice()),
-            schema: Arc::from(Vec::<TestType>::new().into_boxed_slice()),
-            column_buffer_max_lens: Arc::from(Vec::<usize>::new().into_boxed_slice()),
-            use_piecewise_lobs: false,
+            max_str_len: 1024,
+            lob_strategy: OdbcLobStrategy::Bounded,
+            map_type: Box::new(|_, _, _| Ok(TestType::Text)),
             batch_size: 1,
             connection_limiter: OdbcConnectionLimiter::new(1),
             execution_options: OdbcExecutionOptions::default(),
@@ -5058,15 +5029,8 @@ where
         &connection_limiter,
         execution_options,
         pre_execution_queries,
-        map_type,
+        &map_type,
     )?;
-    let use_piecewise_lobs = uses_piecewise_lobs(
-        lob_strategy,
-        &metadata.schema,
-        &metadata.data_types,
-        max_str_len,
-    );
-
     let (arrow_types, record_schema) = odbc_arrow_schema(&metadata.names, &metadata.schema);
 
     let mut destination = ArrowDestination::new();
@@ -5076,49 +5040,28 @@ where
         Arc::clone(&record_schema),
     );
 
-    let names = Arc::from(metadata.names.into_boxed_slice());
-    let schema = Arc::from(metadata.schema.into_boxed_slice());
-    let column_buffer_max_lens = Arc::from(metadata.column_buffer_max_lens.into_boxed_slice());
-
     queries.par_iter().try_for_each(|query| {
-        if use_piecewise_lobs {
-            piecewise_fetch_partition::<TS, E, _, _>(
-                conn,
-                query.as_str(),
-                &names,
-                &schema,
-                batch_size,
-                Arc::clone(&connection_limiter),
-                execution_options,
-                pre_execution_queries,
-                replace_invalid_utf16,
-                replace_invalid_utf8,
-                Arc::clone(&record_schema),
-                |record_batch| {
-                    destination
-                        .push_record_batch(record_batch)
-                        .map_err(anyhow::Error::from)?;
-                    Ok(true)
-                },
-                || false,
-            )
-        } else {
-            arrow_fetch_partition::<TS, E>(
-                conn,
-                query.as_str(),
-                &names,
-                &schema,
-                &column_buffer_max_lens,
-                batch_size,
-                Arc::clone(&connection_limiter),
-                execution_options,
-                pre_execution_queries,
-                replace_invalid_utf16,
-                replace_invalid_utf8,
-                Arc::clone(&record_schema),
-                &destination,
-            )
-        }
+        fetch_arrow_partition::<TS, E, _, _>(
+            conn,
+            query.as_str(),
+            max_str_len,
+            lob_strategy,
+            &map_type,
+            batch_size,
+            Arc::clone(&connection_limiter),
+            execution_options,
+            pre_execution_queries,
+            replace_invalid_utf16,
+            replace_invalid_utf8,
+            Arc::clone(&record_schema),
+            |batch| {
+                destination
+                    .push_record_batch(batch)
+                    .map_err(anyhow::Error::from)?;
+                Ok(true)
+            },
+            || false,
+        )
     })?;
 
     destination
@@ -5638,56 +5581,6 @@ where
 }
 
 #[cfg(feature = "dst_arrow")]
-fn piecewise_fetch_partition<TS, E, Emit, Cancel>(
-    conn: &str,
-    query: &str,
-    names: &[String],
-    schema: &[TS],
-    batch_size: usize,
-    connection_limiter: Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-    pre_execution_queries: Option<&[String]>,
-    replace_invalid_utf16: bool,
-    replace_invalid_utf8: bool,
-    arrow_schema: Arc<Schema>,
-    emit_batch: Emit,
-    should_cancel: Cancel,
-) -> Result<(), E>
-where
-    TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
-    E: OdbcCoreError + Send,
-    Emit: FnMut(RecordBatch) -> Result<bool, E>,
-    Cancel: Fn() -> bool,
-{
-    if should_cancel() {
-        return Ok(());
-    }
-
-    let _connection_permit = connection_limiter.acquire();
-    if should_cancel() {
-        return Ok(());
-    }
-    let cursor = execute_query_with_pre_execution::<E>(
-        TS::source_name(),
-        conn,
-        query,
-        execution_options,
-        pre_execution_queries,
-    )?;
-    piecewise_fetch_cursor::<TS, E, Emit, Cancel>(
-        cursor,
-        names,
-        schema,
-        batch_size,
-        replace_invalid_utf16,
-        replace_invalid_utf8,
-        arrow_schema,
-        emit_batch,
-        should_cancel,
-    )
-}
-
-#[cfg(feature = "dst_arrow")]
 fn piecewise_fetch_cursor<TS, E, Emit, Cancel>(
     mut cursor: OdbcCursor,
     names: &[String],
@@ -5780,47 +5673,6 @@ where
 }
 
 #[cfg(feature = "dst_arrow")]
-fn arrow_fetch_partition<TS, E>(
-    conn: &str,
-    query: &str,
-    names: &[String],
-    schema: &[TS],
-    column_buffer_max_lens: &[usize],
-    batch_size: usize,
-    connection_limiter: Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-    pre_execution_queries: Option<&[String]>,
-    replace_invalid_utf16: bool,
-    replace_invalid_utf8: bool,
-    arrow_schema: Arc<Schema>,
-    destination: &ArrowDestination,
-) -> Result<(), E>
-where
-    TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
-    E: OdbcCoreError + Send,
-{
-    let _connection_permit = connection_limiter.acquire();
-    let cursor = execute_query_with_pre_execution::<E>(
-        TS::source_name(),
-        conn,
-        query,
-        execution_options,
-        pre_execution_queries,
-    )?;
-    arrow_fetch_cursor_to_destination::<TS, E>(
-        cursor,
-        names,
-        schema,
-        column_buffer_max_lens,
-        batch_size,
-        replace_invalid_utf16,
-        replace_invalid_utf8,
-        arrow_schema,
-        destination,
-    )
-}
-
-#[cfg(feature = "dst_arrow")]
 fn arrow_fetch_cursor_to_destination<TS, E>(
     cursor: OdbcCursor,
     names: &[String],
@@ -5873,10 +5725,9 @@ struct OdbcRecordBatchStreamPlan<TS, E> {
     conn: String,
     queries: Vec<String>,
     cancelled: Arc<AtomicBool>,
-    names: Arc<[String]>,
-    schema: Arc<[TS]>,
-    column_buffer_max_lens: Arc<[usize]>,
-    use_piecewise_lobs: bool,
+    max_str_len: usize,
+    lob_strategy: OdbcLobStrategy,
+    map_type: Box<dyn Fn(DataType, Nullability, &str) -> Result<TS, E> + Send + Sync>,
     batch_size: usize,
     connection_limiter: Arc<OdbcConnectionLimiter>,
     execution_options: OdbcExecutionOptions,
@@ -5957,22 +5808,21 @@ where
                 if plan.cancelled.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                arrow_stream_fetch_partition::<TS, E>(
+                fetch_arrow_partition::<TS, E, _, _>(
                     &plan.conn,
                     query,
-                    &plan.names,
-                    &plan.schema,
-                    &plan.column_buffer_max_lens,
-                    plan.use_piecewise_lobs,
+                    plan.max_str_len,
+                    plan.lob_strategy,
+                    plan.map_type.as_ref(),
                     plan.batch_size,
                     Arc::clone(&plan.connection_limiter),
                     plan.execution_options,
-                    &plan.pre_execution_queries,
+                    Some(&plan.pre_execution_queries),
                     plan.replace_invalid_utf16,
                     plan.replace_invalid_utf8,
                     Arc::clone(&plan.arrow_schema),
-                    sender.clone(),
-                    Arc::clone(&plan.cancelled),
+                    |batch| Ok(send_stream_message(&sender, &plan.cancelled, Ok(batch))),
+                    || plan.cancelled.load(Ordering::Acquire),
                 )
             });
             if let Err(error) = result {
@@ -6020,7 +5870,7 @@ pub(crate) fn odbc_record_batch_iter_impl<TS, E>(
     lob_strategy: OdbcLobStrategy,
     replace_invalid_utf16: bool,
     replace_invalid_utf8: bool,
-    map_type: impl Fn(DataType, Nullability, &str) -> Result<TS, E> + Send + Sync,
+    map_type: impl Fn(DataType, Nullability, &str) -> Result<TS, E> + Send + Sync + 'static,
 ) -> Result<OdbcRecordBatchIterator<TS, E>, E>
 where
     TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync + 'static,
@@ -6037,14 +5887,8 @@ where
         &connection_limiter,
         execution_options,
         pre_execution_queries,
-        map_type,
+        &map_type,
     )?;
-    let use_piecewise_lobs = uses_piecewise_lobs(
-        lob_strategy,
-        &metadata.schema,
-        &metadata.data_types,
-        max_str_len,
-    );
     let (_, record_schema) = odbc_arrow_schema(&metadata.names, &metadata.schema);
     let cancelled = Arc::new(AtomicBool::new(false));
 
@@ -6055,10 +5899,9 @@ where
             .map(|query| query.as_str().to_string())
             .collect(),
         cancelled,
-        names: Arc::from(metadata.names.clone().into_boxed_slice()),
-        schema: Arc::from(metadata.schema.into_boxed_slice()),
-        column_buffer_max_lens: Arc::from(metadata.column_buffer_max_lens.into_boxed_slice()),
-        use_piecewise_lobs,
+        max_str_len,
+        lob_strategy,
+        map_type: Box::new(map_type),
         batch_size,
         stream_queue_capacity: stream_queue_capacity(
             connection_limiter.max_connections,
@@ -6083,58 +5926,69 @@ where
 }
 
 #[cfg(feature = "dst_arrow")]
-fn arrow_stream_fetch_partition<TS, E>(
+fn fetch_arrow_partition<TS, E, Emit, Cancel>(
     conn: &str,
     query: &str,
-    names: &[String],
-    schema: &[TS],
-    column_buffer_max_lens: &[usize],
-    use_piecewise_lobs: bool,
+    max_str_len: usize,
+    lob_strategy: OdbcLobStrategy,
+    map_type: &dyn Fn(DataType, Nullability, &str) -> Result<TS, E>,
     batch_size: usize,
     connection_limiter: Arc<OdbcConnectionLimiter>,
     execution_options: OdbcExecutionOptions,
-    pre_execution_queries: &[String],
+    pre_execution_queries: Option<&[String]>,
     replace_invalid_utf16: bool,
     replace_invalid_utf8: bool,
     arrow_schema: Arc<Schema>,
-    sender: SyncSender<Result<RecordBatch, ConnectorXError>>,
-    cancelled: Arc<AtomicBool>,
+    mut emit: Emit,
+    cancelled: Cancel,
 ) -> Result<(), E>
 where
     TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
     E: OdbcCoreError + Send,
+    Emit: FnMut(RecordBatch) -> Result<bool, E>,
+    Cancel: Fn() -> bool,
 {
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled() {
         return Ok(());
-    }
-    if use_piecewise_lobs {
-        return piecewise_fetch_partition::<TS, E, _, _>(
-            conn,
-            query,
-            names,
-            schema,
-            batch_size,
-            connection_limiter,
-            execution_options,
-            Some(pre_execution_queries),
-            replace_invalid_utf16,
-            replace_invalid_utf8,
-            arrow_schema,
-            |record_batch| Ok(send_stream_message(&sender, &cancelled, Ok(record_batch))),
-            || cancelled.load(Ordering::Acquire),
-        );
     }
     let _connection_permit = connection_limiter.acquire();
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled() {
         return Ok(());
     }
-    let cursor = execute_query_with_pre_execution::<E>(
+    let mut cursor = execute_query_with_pre_execution::<E>(
         TS::source_name(),
         conn,
         query,
         execution_options,
-        Some(pre_execution_queries),
+        pre_execution_queries,
     )?;
+    // Bind from this cursor. The first query establishes the output contract,
+    // but neither its maximum widths nor its LOB strategy apply to other SQL.
+    let metadata = fetch_metadata_from_cursor::<TS, E, _>(&mut cursor, max_str_len, map_type)?;
+    let schema = metadata.schema.as_slice();
+    if schema.len() != arrow_schema.fields().len()
+        || schema
+            .iter()
+            .zip(arrow_schema.fields())
+            .any(|(ty, field)| &ty.arrow_data_type() != field.data_type())
+    {
+        return Err(anyhow!("ODBC partition has incompatible Arrow column types").into());
+    }
+    let names = metadata.names.as_slice();
+    if uses_piecewise_lobs(lob_strategy, schema, &metadata.data_types, max_str_len) {
+        return piecewise_fetch_cursor::<TS, E, _, _>(
+            cursor,
+            names,
+            schema,
+            batch_size,
+            replace_invalid_utf16,
+            replace_invalid_utf8,
+            arrow_schema,
+            emit,
+            cancelled,
+        );
+    }
+    let column_buffer_max_lens = metadata.column_buffer_max_lens.as_slice();
     let batch_size = bounded_batch_size(
         TS::source_name(),
         schema,
@@ -6151,11 +6005,11 @@ where
     )?;
     let mut cursor = cursor.bind_buffer(buffer)?;
 
-    while !cancelled.load(Ordering::Acquire) {
+    while !cancelled() {
         let Some(batch) = cursor.fetch_with_truncation_check(true)? else {
             break;
         };
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled() {
             break;
         }
         let record_batch = build_record_batch::<TS, E>(
@@ -6166,7 +6020,7 @@ where
             replace_invalid_utf8,
             Arc::clone(&arrow_schema),
         )?;
-        if !send_stream_message(&sender, &cancelled, Ok(record_batch)) {
+        if !emit(record_batch)? {
             break;
         }
     }

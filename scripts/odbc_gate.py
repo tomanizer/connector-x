@@ -40,7 +40,7 @@ def run(target, features, minimum, live):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    minimum = {"odbc": 24, "db2": 21, "sybase": 29}[backend]
+    minimum = {"odbc": 25, "db2": 21, "sybase": 29}[backend]
     live = mode == "live"
     if mode not in ("live", "offline"):
         raise SystemExit("expected live or offline")
