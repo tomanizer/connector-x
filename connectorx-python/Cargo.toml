@@ -1,4 +1,5 @@
 [package]
+publish = false
 authors = ["Weiyuan Wu <youngw@sfu.ca>"]
 edition = "2021"
 name = "connectorx-python"

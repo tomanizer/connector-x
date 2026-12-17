@@ -2,13 +2,9 @@ name: benchmark
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - prerelease
-      - main
-  pull_request:
-    branches:
-      - main
+
+permissions:
+  contents: read
 
 jobs:
   benchmark:
@@ -68,7 +64,7 @@ jobs:
           tool: "pytest"
           output-file-path: benchmark.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
+          auto-push: false
           alert-threshold: "100%"
           fail-threshold: "200%"
           comment-always: true

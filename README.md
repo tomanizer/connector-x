@@ -1,3 +1,26 @@
+# ConnectorX for ODBC, Db2 and SAP ASE
+
+This experimental [downstream fork](https://github.com/tomanizer/connector-x)
+extends [SFU ConnectorX](https://github.com/sfu-db/connector-x) with generic
+ODBC, IBM Db2 and SAP/Sybase ASE. It adds direct Arrow and Arrow Stream
+reads, connection limits, queue backpressure, driver-specific conversions
+and route comparisons. The public Python API also materializes Polars and
+pandas results through Arrow.
+
+**Before use**, review the [fork guide and compatibility matrix](docs/fork/index.md).
+Wide decimals, ASE binary values with piecewise LOBs, partition SQL and
+driver-reported buffer widths have unresolved risks. Validate your driver
+and workload. Full correctness and performance qualification is planned
+for M2. Historical PostgreSQL results below apply to upstream workloads.
+
+- [Build and verify an internal wheel](docs/fork/operations.md) · [Driver setup](docs/databases/odbc.md)
+- [Reconciliation plan](docs/fork/reconciliation.md) · [Evaluation protocol](docs/fork/evaluation.md)
+- [Fork issues](https://github.com/tomanizer/connector-x/issues) · [Milestones](https://github.com/tomanizer/connector-x/milestones) · [Working agreements](AGENTS.md)
+
+## Upstream project and examples
+
+The following badges, public package, benchmarks and community links belong to upstream.
+
 # ConnectorX [![status][ci_badge]][ci_page] [![discussions][discussion_badge]][discussion_page] [![Downloads][download_badge]][download_page]
 
 [ci_badge]: https://github.com/sfu-db/connector-x/actions/workflows/ci.yml/badge.svg?branch=main&event=push
