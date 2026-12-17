@@ -1,5 +1,7 @@
 # Introduction
 
+For ODBC, Db2 and ASE, start with the [fork guide](fork/index.md). The introduction below describes upstream ConnectorX.
+
 Load data from <img src="https://raw.githubusercontent.com/sfu-db/connector-x/main/assets/sources.gif" width="6.5%" style="margin-bottom: -2px"/> to <img src="https://raw.githubusercontent.com/sfu-db/connector-x/main/assets/destinations.gif" width="7%" style="margin-bottom: -2px"/>, the fastest way.
 
 ConnectorX enables you to load data from databases into Python in the fastest and most memory efficient way. It is a Python package that provides a high-level interface to the popular database connectors. Here is our rust documentation: [rust-docs](https://sfu-db.github.io/connector-x/rust-docs/connectorx/).
@@ -76,6 +78,8 @@ partition to the database and then write the returned data to the destination ro
 
 Example connection string, supported protocols and data types for each data source can be found [here](https://sfu-db.github.io/connector-x/databases.html).
 
+ODBC-backed sources are available for generic ODBC drivers, Sybase ASE, and IBM Db2. Install the platform ODBC manager plus the target database driver at runtime; ConnectorX does not bundle commercial or database-specific ODBC drivers in Python wheels.
+
 For more planned data sources, please check out our [discussion](https://github.com/sfu-db/connector-x/discussions/61).
 
 ## Sources
@@ -87,9 +91,12 @@ For more planned data sources, please check out our [discussion](https://github.
 - [x] Clickhouse
 - [x] SQL Server
 - [x] Azure SQL Database (through mssql protocol)
+- [x] Sybase ASE (through ODBC)
+- [x] IBM Db2 (through ODBC)
+- [x] Generic ODBC
 - [x] Oracle
 - [x] Big Query
-- [ ] ODBC (WIP)
+- [x] Trino
 - [ ] ...
 
 ## Destinations

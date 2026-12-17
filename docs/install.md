@@ -2,13 +2,25 @@
 
 ## Installation
 
-### Pip
+For this fork follow the [internal wheel policy](fork/operations.md).
+Build from a reviewed fork commit. The index package below belongs to upstream.
+
+### Pip for upstream
 
 The easiest way to install ConnectorX is using pip, with the following command:
 
 ```bash
 pip install connectorx
 ```
+
+The Python wheel includes ConnectorX itself, but not database-specific ODBC drivers. To use generic ODBC, Sybase, or Db2 sources, install the platform ODBC manager and the target database driver separately:
+
+* Linux needs unixODBC runtime libraries and the target driver registered with unixODBC.
+* macOS needs Homebrew `unixodbc` and the target driver installed locally.
+* Windows uses the Windows ODBC manager and needs the vendor driver installed and registered.
+
+See the [ODBC database page](./databases/odbc.md) for connection-string forms, driver examples, and live-test setup.
+The fork release workflow is disabled. A platform manager smoke test alone cannot establish database compatibility.
 
 ### Databricks containers
 
@@ -60,16 +72,20 @@ Do not assume an older published wheel contains this build change.
 
 * Step 1: Fresh clone of source.
 ```bash
-git clone https://github.com/sfu-db/connector-x.git
+git clone https://github.com/tomanizer/connector-x.git
+cd connector-x
 ```
 
-* Step 2: Install and switch to the correct rust version (please refer [this file](https://github.com/sfu-db/connector-x/blob/main/.github/workflows/release.yml) and search for `rust` for the latest using version).
-```bash
-rustup install {version}
-rustup override set {version}
-```
+* Step 2: Install stable Rust with rustfmt and Clippy. Record the version used. Check the [build limitations](fork/operations.md).
 
-* Step 3: Install system dependencies. Please refer to [release.yml](https://github.com/sfu-db/connector-x/blob/main/.github/workflows/release.yml) for dependencies needed for different os.
+* Step 3: Install system dependencies. Please refer to [release.yml](https://github.com/tomanizer/connector-x/blob/main/.github/workflows/release.yml) for dependencies needed for different operating systems.
+
+    ConnectorX wheels link against the platform ODBC manager so the Python package can expose Sybase, Db2, and generic ODBC sources. Database-specific ODBC drivers are runtime dependencies and are not bundled in wheels.
+
+    * Linux source builds need unixODBC development headers, for example `unixodbc-dev` on Debian/Ubuntu or `unixODBC-devel` on RHEL-compatible distributions.
+    * macOS source builds need Homebrew `unixodbc`.
+    * Windows source builds use the Windows ODBC manager and do not need unixODBC, but users still need to install the vendor driver for the database they connect to.
+    * At runtime, install/register the matching database driver separately, such as FreeTDS or SAP ASE SDK for Sybase, IBM Data Server Driver for ODBC and CLI for Db2, or psqlODBC for PostgreSQL-backed generic ODBC.
 
 * Step 4: Install python dependencies.
 ```bash

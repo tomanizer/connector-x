@@ -11,6 +11,10 @@ repository = "https://github.com/tomanizer/connector-x"
 version = "0.4.6"
 
 [dependencies]
+odbc-api = { version = "25", default-features = false, features = [
+  "odbc_version_3_5",
+], optional = true }
+
 anyhow = "1"
 fehler = "1"
 itertools = "0.15"
@@ -112,6 +116,7 @@ pprof = { version = "0.14", features = ["flamegraph"] }
 
 [features]
 all = [
+  "src_odbc", "src_sybase", "src_db2",
   "src_sqlite",
   "src_postgres",
   "src_redshift",
@@ -133,6 +138,12 @@ default = ["fptr"]
 dst_arrow = ["arrow", "rust_decimal"]
 dst_polars = ["dst_arrow", "polars", "polars-arrow"]
 fptr = []
+sybase_odbc_spike = ["odbc-api"]
+db2_odbc_spike = ["odbc-api"]
+src_sybase = ["odbc-api", "rust_decimal", "num-traits", "urlencoding"]
+src_db2 = ["odbc-api", "rust_decimal", "num-traits", "urlencoding"]
+src_odbc = ["odbc-api", "rust_decimal", "num-traits", "urlencoding"]
+
 src_bigquery = ["gcp-bigquery-client", "tokio"]
 src_csv = ["csv", "regex"]
 src_dummy = ["num-traits"]
@@ -216,6 +227,18 @@ integrated-auth-gssapi = [
   "tiberius?/integrated-auth-gssapi",
   "mssql-tds?/gssapi",
 ]
+
+[[bench]]
+name = "sybase_odbc"
+harness = false
+
+[[bench]]
+name = "db2_odbc"
+harness = false
+
+[[bench]]
+name = "odbc"
+harness = false
 
 [package.metadata.docs.rs]
 features = ["all"]

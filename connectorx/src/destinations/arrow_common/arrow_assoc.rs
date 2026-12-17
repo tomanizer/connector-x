@@ -1,3 +1,4 @@
+use super::ArrowTypeSystem;
 use super::{
     errors::{ArrowDestinationError, Result},
     typesystem::{DateTimeWrapperMicro, NaiveDateTimeWrapperMicro, NaiveTimeWrapperMicro},
@@ -25,7 +26,43 @@ pub trait ArrowAssoc {
 
     fn builder(nrows: usize) -> Self::Builder;
     fn append(builder: &mut Self::Builder, value: Self) -> Result<()>;
+    fn append_with_typesystem(
+        builder: &mut Self::Builder,
+        value: Self,
+        _dt: ArrowTypeSystem,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        Self::append(builder, value)
+    }
     fn field(header: &str) -> Field;
+}
+
+fn decimal_mantissa(value: Decimal, dt: ArrowTypeSystem) -> Result<i128> {
+    let ArrowTypeSystem::Decimal128(_, precision, scale) = dt else {
+        return Ok(decimal_to_i128(value, DEFAULT_ARROW_DECIMAL_SCALE as u32)?);
+    };
+    if precision == 0 || precision > 38 || scale < 0 || scale as u8 > precision {
+        return Err(anyhow::anyhow!("unsupported decimal metadata").into());
+    }
+    let mut n = value.mantissa();
+    let scale = scale as u32;
+    if scale >= value.scale() {
+        n = n
+            .checked_mul(10_i128.pow(scale - value.scale()))
+            .ok_or_else(|| anyhow::anyhow!("decimal overflow"))?;
+    } else {
+        let divisor = 10_i128.pow(value.scale() - scale);
+        if n % divisor != 0 {
+            return Err(anyhow::anyhow!("inexact decimal rescale").into());
+        }
+        n /= divisor;
+    }
+    if n.unsigned_abs() >= 10_u128.pow(precision.into()) {
+        return Err(anyhow::anyhow!("decimal exceeds precision").into());
+    }
+    Ok(n)
 }
 
 macro_rules! impl_arrow_assoc {
@@ -90,6 +127,15 @@ impl ArrowAssoc for Decimal {
         Ok(())
     }
 
+    fn append_with_typesystem(
+        builder: &mut Self::Builder,
+        value: Self,
+        dt: ArrowTypeSystem,
+    ) -> Result<()> {
+        builder.append_value(decimal_mantissa(value, dt)?);
+        Ok(())
+    }
+
     fn field(header: &str) -> Field {
         Field::new(header, DEFAULT_ARROW_DECIMAL, false)
     }
@@ -108,6 +154,18 @@ impl ArrowAssoc for Option<Decimal> {
                 v,
                 DEFAULT_ARROW_DECIMAL_SCALE as u32,
             )?)),
+            None => builder.append_null(),
+        }
+        Ok(())
+    }
+
+    fn append_with_typesystem(
+        builder: &mut Self::Builder,
+        value: Self,
+        dt: ArrowTypeSystem,
+    ) -> Result<()> {
+        match value {
+            Some(v) => builder.append_option(Some(decimal_mantissa(v, dt)?)),
             None => builder.append_null(),
         }
         Ok(())

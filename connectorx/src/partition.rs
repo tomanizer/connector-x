@@ -15,6 +15,19 @@
     allow(unused_imports, unused_variables, unreachable_code)
 )]
 
+#[cfg(feature = "src_db2")]
+use crate::sources::db2::{
+    db2_conn_string, db2_execution_options, fetch_i64_pair as db2_fetch_i64_pair, Db2Options,
+};
+#[cfg(feature = "src_odbc")]
+use crate::sources::odbc::{
+    fetch_i64_pair as odbc_fetch_i64_pair, odbc_conn_string, odbc_execution_options, OdbcOptions,
+};
+#[cfg(feature = "src_sybase")]
+use crate::sources::sybase::{
+    fetch_i64_pair as sybase_fetch_i64_pair, sybase_conn_string, sybase_execution_options,
+    SybaseOptions,
+};
 use std::convert::TryFrom;
 #[cfg(feature = "src_clickhouse")]
 use std::sync::Arc;
@@ -42,6 +55,9 @@ use crate::sources::trino::TrinoDialect;
     feature = "src_oracle",
     feature = "src_bigquery",
     feature = "src_trino",
+    feature = "src_db2",
+    feature = "src_odbc",
+    feature = "src_sybase",
     feature = "src_clickhouse",
 ))]
 use crate::sql::get_partition_range_query;
@@ -95,6 +111,9 @@ use tokio_util::compat::TokioAsyncWriteCompatExt;
     feature = "src_trino",
     feature = "src_clickhouse",
     feature = "src_sqlite",
+    feature = "src_odbc",
+    feature = "src_sybase",
+    feature = "src_db2",
 ))]
 use url::Url;
 
@@ -121,7 +140,7 @@ impl PartitionQuery {
         }
     }
 
-    /// Queries to run before the partition range lookup. Only MySQL and Postgres use them.
+    /// Queries to run before the partition range lookup. Used by PostgreSQL, MySQL and ODBC sources.
     pub fn with_pre_execution_queries(mut self, pre_execution_queries: Option<&[String]>) -> Self {
         self.pre_execution_queries = pre_execution_queries.map(|s| s.to_vec());
         self
@@ -222,7 +241,7 @@ pub fn get_col_range(source_conn: &SourceConn, query: &str, col: &str) -> OutRes
     get_col_range_with_pre_queries(source_conn, query, col, None)
 }
 
-/// Like `get_col_range`, but runs `pre_execution_queries` first (MySQL and Postgres only).
+/// Like `get_col_range`, but runs `pre_execution_queries` first.
 pub fn get_col_range_with_pre_queries(
     source_conn: &SourceConn,
     query: &str,
@@ -257,6 +276,18 @@ pub fn get_col_range_with_pre_queries(
             query,
             col,
         )?),
+        #[cfg(feature = "src_sybase")]
+        SourceType::Sybase => {
+            sybase_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
+        }
+        #[cfg(feature = "src_db2")]
+        SourceType::Db2 => {
+            db2_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
+        }
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            odbc_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
+        }
         #[cfg(feature = "src_oracle")]
         SourceType::Oracle => oracle_get_partition_range(&source_conn.conn, query, col),
         #[cfg(feature = "src_bigquery")]
@@ -298,6 +329,30 @@ pub fn get_part_query(
         SourceType::MsSQL => {
             single_col_partition_query(query, col, lower, upper, &MsSqlDialect {})?
         }
+        #[cfg(feature = "src_sybase")]
+        SourceType::Sybase => crate::sql_odbc::single_col_partition_query(
+            query,
+            col,
+            lower,
+            upper,
+            &crate::sql_odbc::OdbcSqlDialect::Sybase,
+        )?,
+        #[cfg(feature = "src_db2")]
+        SourceType::Db2 => crate::sql_odbc::single_col_partition_query(
+            query,
+            col,
+            lower,
+            upper,
+            &crate::sql_odbc::OdbcSqlDialect::Db2,
+        )?,
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => crate::sql_odbc::single_col_partition_query(
+            query,
+            col,
+            lower,
+            upper,
+            &crate::sql_odbc::OdbcSqlDialect::Generic,
+        )?,
         #[cfg(feature = "src_oracle")]
         SourceType::Oracle => {
             single_col_partition_query(query, col, lower, upper, &OracleDialect {})?
@@ -640,6 +695,60 @@ fn mssql_get_partition_range(conn: &Url, query: &str, col: &str) -> (i64, i64) {
     };
 
     (min_v, max_v)
+}
+
+#[cfg(feature = "src_sybase")]
+#[throws(ConnectorXOutError)]
+fn sybase_get_partition_range(
+    conn: &Url,
+    query: &str,
+    col: &str,
+    pre: Option<&[String]>,
+) -> (i64, i64) {
+    let execution_options = sybase_execution_options(conn.as_str(), SybaseOptions::from_env())?;
+    let conn = sybase_conn_string(conn.as_str())?;
+    let range_query = crate::sql_odbc::get_partition_range_query(
+        query,
+        col,
+        &crate::sql_odbc::OdbcSqlDialect::Sybase,
+    )?;
+    sybase_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
+}
+
+#[cfg(feature = "src_db2")]
+#[throws(ConnectorXOutError)]
+fn db2_get_partition_range(
+    conn: &Url,
+    query: &str,
+    col: &str,
+    pre: Option<&[String]>,
+) -> (i64, i64) {
+    let execution_options = db2_execution_options(conn.as_str(), Db2Options::from_env())?;
+    let conn = db2_conn_string(conn.as_str())?;
+    let range_query = crate::sql_odbc::get_partition_range_query(
+        query,
+        col,
+        &crate::sql_odbc::OdbcSqlDialect::Db2,
+    )?;
+    db2_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
+}
+
+#[cfg(feature = "src_odbc")]
+#[throws(ConnectorXOutError)]
+fn odbc_get_partition_range(
+    conn: &Url,
+    query: &str,
+    col: &str,
+    pre: Option<&[String]>,
+) -> (i64, i64) {
+    let execution_options = odbc_execution_options(conn.as_str(), OdbcOptions::from_env())?;
+    let conn = odbc_conn_string(conn.as_str())?;
+    let range_query = crate::sql_odbc::get_partition_range_query(
+        query,
+        col,
+        &crate::sql_odbc::OdbcSqlDialect::Generic,
+    )?;
+    odbc_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
 }
 
 #[cfg(feature = "src_oracle")]

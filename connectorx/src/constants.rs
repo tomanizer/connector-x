@@ -2,11 +2,9 @@
 use arrow::datatypes::DataType as ArrowDataType;
 
 /// Precision used for Arrow `Decimal128` columns when the source does not give one.
-#[cfg(feature = "dst_arrow")]
 pub const DEFAULT_ARROW_DECIMAL_PRECISION: u8 = 38;
 
 /// Scale used for Arrow `Decimal128` columns when the source does not give one.
-#[cfg(feature = "dst_arrow")]
 pub const DEFAULT_ARROW_DECIMAL_SCALE: i8 = 10;
 
 /// Default Arrow decimal type, `Decimal128(38, 10)`.
@@ -29,7 +27,10 @@ pub const RECORD_BATCH_SIZE: usize = 64 * KILO;
     feature = "src_postgres",
     feature = "src_mysql",
     feature = "src_oracle",
-    feature = "src_mssql_common"
+    feature = "src_mssql_common",
+    feature = "src_db2",
+    feature = "src_odbc",
+    feature = "src_sybase"
 ))]
 pub const DB_BUFFER_SIZE: usize = 32;
 

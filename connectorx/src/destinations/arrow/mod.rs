@@ -23,7 +23,7 @@ use anyhow::anyhow;
 use arrow::{datatypes::Schema, record_batch::RecordBatch};
 use arrow_assoc::ArrowAssoc;
 use fehler::{throw, throws};
-use funcs::{FFinishBuilder, FNewBuilder, FNewField};
+use funcs::{new_builder, new_field, FFinishBuilder};
 use itertools::Itertools;
 use std::{
     any::Any,
@@ -114,7 +114,7 @@ impl Destination for ArrowDestination {
             .schema
             .iter()
             .zip_eq(&self.names)
-            .map(|(&dt, h)| Ok(Realize::<FNewField>::realize(dt)?(h.as_str())))
+            .map(|(&dt, h)| new_field(dt, h.as_str()))
             .collect::<Result<Vec<_>>>()?;
         self.arrow_schema = Arc::new(Schema::new(fields));
     }
@@ -268,7 +268,7 @@ impl ArrowPartitionWriter {
         let builders = self
             .schema
             .iter()
-            .map(|dt| Ok(Realize::<FNewBuilder>::realize(*dt)?(self.batch_size)))
+            .map(|dt| new_builder(*dt, self.batch_size))
             .collect::<Result<Vec<_>>>()?;
         self.builders.replace(builders);
     }
@@ -335,11 +335,12 @@ where
         loop {
             match &mut self.builders {
                 Some(builders) => {
-                    <T as ArrowAssoc>::append(
+                    <T as ArrowAssoc>::append_with_typesystem(
                         builders[col]
                             .downcast_mut::<T::Builder>()
                             .ok_or_else(|| anyhow!("cannot cast arrow builder for append"))?,
                         value,
+                        self.schema[col],
                     )?;
                     break;
                 }
@@ -364,3 +365,109 @@ where
 #[allow(clippy::duplicate_mod)]
 #[path = "../destination_tests.rs"]
 mod tests;
+
+impl ArrowDestination {
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn push_record_batch(&self, batch: RecordBatch) {
+        let mut guard = self
+            .data
+            .lock()
+            .map_err(|e| anyhow!("mutex poisoned {}", e))?;
+        guard.push(batch);
+    }
+
+    // The Python table export gets its schema from the first batch.
+    #[cfg(any(
+        feature = "src_odbc",
+        feature = "src_sybase",
+        feature = "src_db2",
+        test
+    ))]
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn finish_odbc_batches(&self) {
+        let mut batches = self
+            .data
+            .lock()
+            .map_err(|_| anyhow!("ODBC destination lock poisoned"))?;
+        if batches.is_empty() {
+            batches.push(self.empty_batch());
+        }
+    }
+
+    /// Used by ODBC-backed fast paths (ODBC, DB2, Sybase) to inject a pre-built Arrow
+    /// schema that carries the exact decimal precision/scale from the source driver,
+    /// bypassing the default [`ArrowAssoc`] schema construction.
+    pub fn allocate_with_schema(
+        &mut self,
+        names: Vec<String>,
+        schema: Vec<ArrowTypeSystem>,
+        arrow_schema: Arc<Schema>,
+    ) {
+        self.names = names;
+        self.schema = schema;
+        self.arrow_schema = arrow_schema;
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::*;
+    use crate::destinations::DestinationPartition;
+    use arrow::array::{Array, Decimal128Array};
+    use arrow::datatypes::DataType as ArrowDataType;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn empty_odbc_result_has_one_typed_batch() {
+        let mut destination = ArrowDestination::new();
+        destination
+            .allocate(
+                0,
+                &["amount"],
+                &[ArrowTypeSystem::Decimal128(true, 31, 6)],
+                DataOrder::RowMajor,
+            )
+            .unwrap();
+        let schema = destination.arrow_schema();
+        destination.finish_odbc_batches().unwrap();
+        destination.finish_odbc_batches().unwrap();
+        let batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), schema);
+        assert_eq!(batches[0].num_rows(), 0);
+    }
+
+    #[test]
+    fn decimal128_uses_schema_precision_and_scale() {
+        let mut destination = ArrowDestination::new();
+        destination
+            .allocate(
+                1,
+                &["amount"],
+                &[ArrowTypeSystem::Decimal128(false, 18, 4)],
+                DataOrder::RowMajor,
+            )
+            .unwrap();
+
+        {
+            let mut partitions = destination.partition(1).unwrap();
+            let mut partition = partitions.pop().unwrap();
+            partition.write(Decimal::new(1_234_567, 4)).unwrap();
+            partition.finalize().unwrap();
+        }
+
+        let mut batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = batches.pop().unwrap();
+        assert_eq!(
+            batch.schema().field(0).data_type(),
+            &ArrowDataType::Decimal128(18, 4)
+        );
+        let amount = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(amount.value(0), 1_234_567);
+    }
+}

@@ -138,6 +138,8 @@
 //! - [x] Mysql
 //! - [x] Sqlite
 //! - [x] SQL Server
+//! - [x] IBM Db2
+//! - [x] ODBC
 //! - [x] Oracle
 //! - [x] BigQuery
 //!
@@ -147,7 +149,7 @@
 //!
 //! # Feature gates
 //! By default, ConnectorX does not enable any sources / destinations to keep the dependencies minimal.
-//! Instead, we provide following features for you to opt-in: `src_sqlite`, `src_postgres`, `src_mysql`, `src_mssql`, `src_oracle`, `dst_arrow`, `dst_polars`.
+//! Instead, we provide following features for you to opt-in: `src_sqlite`, `src_postgres`, `src_mysql`, `src_mssql`, `src_db2`, `src_sybase`, `src_odbc`, `src_oracle`, `dst_arrow`, `dst_polars`.
 //! For example, if you'd like to load data from Postgres to Arrow, you can enable `src_postgres` and `dst_arrow` in `Cargo.toml`.
 //! This will enable [`sources::postgres`], [`destinations::arrow`] and [`transports::PostgresArrowTransport`].
 
@@ -180,12 +182,21 @@ pub mod source_router;
 pub mod sources;
 #[doc(hidden)]
 pub mod sql;
+#[cfg(any(feature = "src_odbc", feature = "src_db2", feature = "src_sybase"))]
+pub mod sql_odbc;
 pub mod transports;
 #[doc(hidden)]
 pub mod utils;
 
 /// Common imports for using ConnectorX.
 pub mod prelude {
+    #[cfg(feature = "src_db2")]
+    pub use crate::sources::db2::Db2Source;
+    #[cfg(feature = "src_odbc")]
+    pub use crate::sources::odbc::OdbcSource;
+    #[cfg(feature = "src_sybase")]
+    pub use crate::sources::sybase::SybaseSource;
+
     #[cfg(feature = "dst_arrow")]
     pub use crate::arrow_batch_iter::{set_global_num_thread, RecordBatchIterator};
     pub use crate::data_order::{coordinate, DataOrder};

@@ -56,15 +56,56 @@ Protocol = Literal["csv", "binary", "cursor", "simple", "text"]
 
 
 _BackendT = TypeVar("_BackendT")
+_ODBC_FAMILY_SCHEMES = frozenset({"odbc", "db2", "sybase"})
+_RAW_ODBC_PREFIXES = ("driver=", "dsn=", "filedsn=", "database=")
+
+
+def _odbc_to_pandas(table: pa.Table) -> pd.DataFrame:
+    # Arrow otherwise promotes nullable integers to float64, losing bits above 2**53.
+    import pandas as pd
+    import pyarrow as pa
+
+    nullable = {
+        column.type
+        for column in table.columns
+        if column.null_count and pa.types.is_integer(column.type)
+    }
+    if not nullable:
+        return table.to_pandas(date_as_object=False, split_blocks=False)
+    dtypes = {
+        typ: pd.api.types.pandas_dtype(
+            ("UInt" if pa.types.is_unsigned_integer(typ) else "Int") + str(typ.bit_width)
+        )
+        for typ in nullable
+    }
+    return table.to_pandas(
+        date_as_object=False, split_blocks=False, types_mapper=dtypes.get
+    )
+
+
+def _is_odbc_family_conn(conn: str | ConnectionUrl) -> bool:
+    if not isinstance(conn, str):
+        return False
+
+    conn = conn.lstrip()
+    if conn.lower().startswith(_RAW_ODBC_PREFIXES):
+        return True
+
+    scheme = urllib.parse.urlparse(conn).scheme.lower().split("+", 1)[0]
+    return scheme in _ODBC_FAMILY_SCHEMES
 
 
 def rewrite_conn(
     conn: str | ConnectionUrl, protocol: Protocol | None = None
 ) -> tuple[str, Protocol]:
+    if isinstance(conn, str) and conn.lstrip().lower().startswith(_RAW_ODBC_PREFIXES):
+        return conn, protocol or "binary"
     if not protocol:
         # note: redshift/clickhouse are not compatible with the 'binary' protocol, and use other database
         # drivers to connect. set a compatible protocol and masquerade as the appropriate backend.
-        backend, connection_details = conn.split(":", 1) if conn else ("", "")
+        backend, connection_details = (
+            conn.split(":", 1) if conn and ":" in conn else (conn or "", "")
+        )
         if "redshift" in backend and "-iam" not in backend:
             conn = f"postgresql:{connection_details}"
             protocol = "cursor"
@@ -226,6 +267,22 @@ def read_sql(
     conn: str | ConnectionUrl | dict[str, str] | dict[str, ConnectionUrl],
     query: list[str] | str,
     *,
+    return_type: Literal["arrow_stream"],
+    protocol: Protocol | None = None,
+    partition_on: str | None = None,
+    partition_range: tuple[int, int] | None = None,
+    partition_num: int | None = None,
+    index_col: str | None = None,
+    pre_execution_query: list[str] | str | None = None,
+    **kwargs
+) -> pa.RecordBatchReader: ...
+
+
+@overload
+def read_sql(
+    conn: str | ConnectionUrl | dict[str, str] | dict[str, ConnectionUrl],
+    query: list[str] | str,
+    *,
     return_type: Literal["modin"],
     protocol: Protocol | None = None,
     partition_on: str | None = None,
@@ -284,7 +341,6 @@ def read_sql(
     strategy: str | None = None,
     pre_execution_query: list[str] | str | None = None,
     **kwargs
-
 ) -> pd.DataFrame | mpd.DataFrame | dd.DataFrame | pl.DataFrame | pa.Table | pa.RecordBatchReader:
     """
     Run the SQL query, download the data from database into a dataframe.
@@ -312,7 +368,8 @@ def read_sql(
       strategy of rewriting the federated query for join pushdown.
     pre_execution_query
       SQL query or list of SQL queries executed before main query; can be used to set runtime
-      configurations using SET statements; only applicable for source "Postgres" and "MySQL".
+      configurations using SET statements; only applicable for source "Postgres" and "MySQL",
+      plus generic ODBC, Db2, and Sybase on Arrow-backed paths.
     batch_size
       the maximum size of each batch when return type is `arrow_stream`.
 
@@ -397,19 +454,32 @@ def read_sql(
         pre_execution_queries = None
 
     conn, protocol = rewrite_conn(conn, protocol)
+    is_odbc_family = _is_odbc_family_conn(conn)
 
     if return_type in {"modin", "dask", "pandas"}:
         try_import_module("pandas")
 
-        result = _read_sql(
-            conn,
-            "pandas",
-            queries=queries,
-            protocol=protocol,
-            partition_query=partition_query,
-            pre_execution_queries=pre_execution_queries,
-        )
-        df = reconstruct_pandas(result)
+        if is_odbc_family:
+            try_import_module("pyarrow")
+            result = _read_sql(
+                conn,
+                "arrow",
+                queries=queries,
+                protocol=protocol,
+                partition_query=partition_query,
+                pre_execution_queries=pre_execution_queries,
+            )
+            df = _odbc_to_pandas(reconstruct_arrow(result))
+        else:
+            result = _read_sql(
+                conn,
+                "pandas",
+                queries=queries,
+                protocol=protocol,
+                partition_query=partition_query,
+                pre_execution_queries=pre_execution_queries,
+            )
+            df = reconstruct_pandas(result)
 
         if index_col is not None:
             df.set_index(index_col, inplace=True)
@@ -591,6 +661,8 @@ _ServerBackendT = TypeVar(
         "postgresql",
         "mysql",
         "mssql",
+        "sybase",
+        "db2",
         "oracle",
         "duckdb",
     ],
@@ -632,6 +704,46 @@ class ConnectionUrl(Generic[_BackendT], str):
             must specify "bigquery".
         db_path:
             the path to the bigquery database file.
+        """
+
+    @overload
+    def __new__(
+        cls,
+        *,
+        backend: Literal["odbc"],
+        driver: str | None = None,
+        dsn: str | None = None,
+        username: str = "",
+        password: str = "",
+        server: str = "",
+        port: int | None = None,
+        database: str = "",
+        database_options: dict[str, str] | None = None,
+    ) -> ConnectionUrl[Literal["odbc"]]:
+        """
+        Help to build a generic ODBC connection string URL.
+
+        Parameters
+        ==========
+        backend:
+            must specify "odbc".
+        driver:
+            ODBC driver name or absolute driver library path. Exactly one of driver or dsn is
+            required.
+        dsn:
+            ODBC data source name. Exactly one of driver or dsn is required.
+        username:
+            the database username.
+        password:
+            the database password.
+        server:
+            the database server name. Optional for DSN-only connections.
+        port:
+            the database server port. Requires server.
+        database:
+            the database name.
+        database_options:
+            extra ODBC connection-string keywords.
         """
 
     @overload
@@ -693,6 +805,8 @@ class ConnectionUrl(Generic[_BackendT], str):
         database: str = "",
         database_options: dict[str, str] | None = None,
         db_path: str | Path = "",
+        driver: str | None = None,
+        dsn: str | None = None,
     ) -> ConnectionUrl:
         if raw_connection is not None:
             return super().__new__(cls, raw_connection)
@@ -701,6 +815,41 @@ class ConnectionUrl(Generic[_BackendT], str):
         if backend == "sqlite":
             db_path = urllib.parse.quote(str(db_path))
             connection = f"{backend}://{db_path}"
+        elif backend == "odbc":
+            if bool(driver) == bool(dsn):
+                raise ValueError(
+                    'ConnectionUrl(backend="odbc") requires exactly one of driver or dsn'
+                )
+            if port is not None and not server:
+                raise ValueError(
+                    'ConnectionUrl(backend="odbc") cannot set port without server'
+                )
+
+            options = dict(database_options or {})
+            options["driver" if driver else "dsn"] = driver or dsn or ""
+            if not server:
+                if username:
+                    options["UID"] = username
+                if password:
+                    options["PWD"] = password
+
+            netloc = ""
+            if server:
+                quoted_server = urllib.parse.quote(server, safe="[]:")
+                auth = ""
+                if username or password:
+                    auth = (
+                        urllib.parse.quote(username, safe="")
+                        + ":"
+                        + urllib.parse.quote(password, safe="")
+                        + "@"
+                    )
+                netloc = auth + quoted_server
+                if port is not None:
+                    netloc += f":{port}"
+
+            path = "/" + urllib.parse.quote(database, safe="") if database else "/"
+            connection = f"odbc://{netloc}{path}?" + urllib.parse.urlencode(options)
         else:
             connection = f"{backend}://{username}:{password}@{server}:{port}/{database}"
             if database_options:

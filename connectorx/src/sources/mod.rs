@@ -7,6 +7,17 @@ pub mod bigquery;
 pub mod clickhouse;
 #[cfg(feature = "src_csv")]
 pub mod csv;
+#[cfg(feature = "src_db2")]
+pub mod db2;
+#[cfg(feature = "src_odbc")]
+pub mod odbc;
+#[cfg(any(feature = "src_odbc", feature = "src_sybase", feature = "src_db2"))]
+pub(crate) mod odbc_common;
+#[cfg(any(feature = "src_odbc", feature = "src_sybase", feature = "src_db2"))]
+pub(crate) mod odbc_core;
+#[cfg(feature = "src_sybase")]
+pub mod sybase;
+
 #[cfg(feature = "src_dummy")]
 pub mod dummy;
 #[cfg(feature = "src_mssql_common")]
