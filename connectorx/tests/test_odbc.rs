@@ -829,3 +829,43 @@ fn test_odbc_piecewise_large_rows_use_separate_batches() {
     let mut reader = new_record_batch_iter(&conn, None, &huge, 2, None).unwrap();
     assert!(reader.next_batch().unwrap().is_err());
 }
+
+#[test]
+fn test_odbc_partition_specific_widths() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("partition widths need PostgreSQL");
+        return;
+    }
+    let conn = parse_source(&test_db::postgres_odbc_url(), None).unwrap();
+    let queries = [
+        CXQuery::naked("select cast('a' as varchar(1)) as x"),
+        CXQuery::naked("select cast('abcdefghijklmnop' as varchar(16)) as x"),
+    ];
+    let check = |batches: Vec<arrow::record_batch::RecordBatch>| {
+        let mut values = batches
+            .iter()
+            .map(|b| {
+                assert_eq!(b.num_rows(), 1);
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .unwrap()
+                    .value(0)
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, ["a", "abcdefghijklmnop"]);
+    };
+    check(
+        get_arrow(&conn, None, &queries, None)
+            .unwrap()
+            .arrow()
+            .unwrap(),
+    );
+    let mut reader = new_record_batch_iter(&conn, None, &queries, 2, None).unwrap();
+    check(
+        std::iter::from_fn(|| reader.next_batch())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+    );
+}

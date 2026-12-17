@@ -42,7 +42,7 @@ def run(target, features, minimum, live, selected=()):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    floors = {"odbc": 24, "db2": 21, "sybase": 29}
+    floors = {"odbc": 25, "db2": 21, "sybase": 29}
     if (backend, mode) == ("combined", "offline"):
         features = "src_odbc src_db2 src_sybase dst_arrow fptr"
         for name, floor in floors.items():
