@@ -1012,6 +1012,37 @@ mod tests {
 
     #[cfg(feature = "dst_arrow")]
     #[test]
+    fn piecewise_binary_cells_are_hex_decoded_like_bounded_cells() {
+        use arrow::array::{Array, LargeBinaryArray};
+
+        // Piecewise LOB reads fetch Sybase binary through SQLGetData text, so the
+        // owned cells hold FreeTDS hex just like the bounded text buffers.
+        let column = OdbcColumn::Bytes(vec![Some(b"007F80FF".to_vec()), None]);
+        let array = SybaseTypeSystem::Binary(true)
+            .build_arrow_array_from_owned::<SybaseSourceError>(
+                &column,
+                2,
+                0,
+                Some("payload"),
+                false,
+            )
+            .unwrap();
+        let array = array.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+        assert_eq!(array.value(0), &[0x00_u8, 0x7f, 0x80, 0xff]);
+        assert!(array.is_null(1));
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
+    fn piecewise_binary_cells_reject_invalid_hex() {
+        let column = OdbcColumn::Bytes(vec![Some(b"0G".to_vec())]);
+        assert!(SybaseTypeSystem::Binary(false)
+            .build_arrow_array_from_owned::<SybaseSourceError>(&column, 1, 0, None, false)
+            .is_err());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
     fn build_sybase_binary_array_decodes_hex_text_buffers() {
         use arrow::array::{Array, LargeBinaryArray};
         use odbc_api::buffers::{AnyBuffer, BufferDesc, ColumnBuffer};

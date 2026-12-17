@@ -2927,6 +2927,25 @@ mod tests {
     }
 
     #[test]
+    fn decimal_arrays_preserve_values_wider_than_rust_decimal() {
+        use arrow::array::{Array, Decimal128Array};
+
+        let column = OdbcColumn::Bytes(vec![
+            Some(b"1234567890123456789012345.123456".to_vec()),
+            Some(b"-0.000001".to_vec()),
+            None,
+        ]);
+        let array = build_decimal_array_from_owned::<TestError>(&column, 3, true, 31, 6).unwrap();
+        let array = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(array.value(0), 1234567890123456789012345123456_i128);
+        assert_eq!(array.value(1), -1);
+        assert!(array.is_null(2));
+        assert_eq!(array.precision(), 31);
+        assert_eq!(array.scale(), 6);
+
+    }
+
+    #[test]
     fn rejects_decimal_partition_values_without_truncation() {
         for value in [b"42.9".as_slice(), b"-42.9", b"123.0001", b"123.0"] {
             match parse_partition_value::<TestError>(value, "Sybase", "price", "min") {
