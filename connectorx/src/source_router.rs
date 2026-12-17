@@ -19,6 +19,10 @@ pub enum SourceType {
     MySQL,
     /// `mssql://` (SQL Server).
     MsSQL,
+    Sybase,
+    Db2,
+    Odbc,
+
     /// `oracle://`.
     Oracle,
     /// `bigquery://`.
@@ -48,6 +52,13 @@ impl TryFrom<&str> for SourceConn {
     type Error = ConnectorXError;
 
     fn try_from(conn: &str) -> Result<SourceConn> {
+        #[cfg(feature = "src_odbc")]
+        if crate::sources::odbc_common::is_raw_odbc_conn_string(conn) {
+            let mut url = Url::parse("odbc:///").expect("valid generic ODBC URL");
+            url.query_pairs_mut().append_pair("odbc_connect", conn);
+            return Ok(SourceConn::new(SourceType::Odbc, url, "binary".to_string()));
+        }
+
         let old_url = Url::parse(conn).map_err(|e| anyhow!("parse error: {}", e))?;
 
         // parse connectorx protocol
@@ -72,6 +83,9 @@ impl TryFrom<&str> for SourceConn {
             "sqlite" => Ok(SourceConn::new(SourceType::SQLite, url, proto)),
             "mysql" => Ok(SourceConn::new(SourceType::MySQL, url, proto)),
             "mssql" => Ok(SourceConn::new(SourceType::MsSQL, url, proto)),
+            "sybase" => Ok(SourceConn::new(SourceType::Sybase, url, proto)),
+            "db2" => Ok(SourceConn::new(SourceType::Db2, url, proto)),
+            "odbc" => Ok(SourceConn::new(SourceType::Odbc, url, proto)),
             "oracle" => Ok(SourceConn::new(SourceType::Oracle, url, proto)),
             "bigquery" => Ok(SourceConn::new(SourceType::BigQuery, url, proto)),
             "duckdb" => Ok(SourceConn::new(SourceType::DuckDB, url, proto)),

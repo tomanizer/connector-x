@@ -15,6 +15,21 @@
     allow(unused_imports, unused_variables, unreachable_code)
 )]
 
+#[cfg(feature = "src_db2")]
+use crate::sources::db2::{
+    db2_conn_string, db2_execution_options, fetch_i64_pair as db2_fetch_i64_pair, Db2Options,
+};
+#[cfg(feature = "src_odbc")]
+use crate::sources::odbc::{
+    fetch_i64_pair as odbc_fetch_i64_pair, odbc_conn_string, odbc_execution_options, OdbcOptions,
+};
+#[cfg(feature = "src_sybase")]
+use crate::sources::sybase::{
+    fetch_i64_pair as sybase_fetch_i64_pair, sybase_conn_string, sybase_execution_options,
+    SybaseOptions,
+};
+#[cfg(any(feature = "src_db2", feature = "src_odbc"))]
+use sqlparser::dialect::GenericDialect;
 use std::convert::TryFrom;
 #[cfg(feature = "src_clickhouse")]
 use std::sync::Arc;
@@ -42,6 +57,9 @@ use crate::sources::trino::TrinoDialect;
     feature = "src_oracle",
     feature = "src_bigquery",
     feature = "src_trino",
+    feature = "src_db2",
+    feature = "src_odbc",
+    feature = "src_sybase",
     feature = "src_clickhouse",
 ))]
 use crate::sql::get_partition_range_query;
@@ -66,7 +84,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 #[cfg(feature = "src_clickhouse")]
 use sqlparser::dialect::ClickHouseDialect;
-#[cfg(feature = "src_mssql_common")]
+#[cfg(any(feature = "src_mssql_common", feature = "src_sybase"))]
 use sqlparser::dialect::MsSqlDialect;
 #[cfg(feature = "src_mysql")]
 use sqlparser::dialect::MySqlDialect;
@@ -257,6 +275,18 @@ pub fn get_col_range_with_pre_queries(
             query,
             col,
         )?),
+        #[cfg(feature = "src_sybase")]
+        SourceType::Sybase => {
+            sybase_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
+        }
+        #[cfg(feature = "src_db2")]
+        SourceType::Db2 => {
+            db2_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
+        }
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            odbc_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
+        }
         #[cfg(feature = "src_oracle")]
         SourceType::Oracle => oracle_get_partition_range(&source_conn.conn, query, col),
         #[cfg(feature = "src_bigquery")]
@@ -297,6 +327,18 @@ pub fn get_part_query(
         #[cfg(feature = "src_mssql_common")]
         SourceType::MsSQL => {
             single_col_partition_query(query, col, lower, upper, &MsSqlDialect {})?
+        }
+        #[cfg(feature = "src_sybase")]
+        SourceType::Sybase => {
+            single_col_partition_query(query, col, lower, upper, &MsSqlDialect {})?
+        }
+        #[cfg(feature = "src_db2")]
+        SourceType::Db2 => {
+            single_col_partition_query(query, col, lower, upper, &GenericDialect {})?
+        }
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            single_col_partition_query(query, col, lower, upper, &GenericDialect {})?
         }
         #[cfg(feature = "src_oracle")]
         SourceType::Oracle => {
@@ -640,6 +682,48 @@ fn mssql_get_partition_range(conn: &Url, query: &str, col: &str) -> (i64, i64) {
     };
 
     (min_v, max_v)
+}
+
+#[cfg(feature = "src_sybase")]
+#[throws(ConnectorXOutError)]
+fn sybase_get_partition_range(
+    conn: &Url,
+    query: &str,
+    col: &str,
+    pre: Option<&[String]>,
+) -> (i64, i64) {
+    let execution_options = sybase_execution_options(conn.as_str(), SybaseOptions::from_env())?;
+    let conn = sybase_conn_string(conn.as_str())?;
+    let range_query = get_partition_range_query(query, col, &MsSqlDialect {})?;
+    sybase_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
+}
+
+#[cfg(feature = "src_db2")]
+#[throws(ConnectorXOutError)]
+fn db2_get_partition_range(
+    conn: &Url,
+    query: &str,
+    col: &str,
+    pre: Option<&[String]>,
+) -> (i64, i64) {
+    let execution_options = db2_execution_options(conn.as_str(), Db2Options::from_env())?;
+    let conn = db2_conn_string(conn.as_str())?;
+    let range_query = get_partition_range_query(query, col, &GenericDialect {})?;
+    db2_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
+}
+
+#[cfg(feature = "src_odbc")]
+#[throws(ConnectorXOutError)]
+fn odbc_get_partition_range(
+    conn: &Url,
+    query: &str,
+    col: &str,
+    pre: Option<&[String]>,
+) -> (i64, i64) {
+    let execution_options = odbc_execution_options(conn.as_str(), OdbcOptions::from_env())?;
+    let conn = odbc_conn_string(conn.as_str())?;
+    let range_query = get_partition_range_query(query, col, &GenericDialect {})?;
+    odbc_fetch_i64_pair(&conn, range_query.as_str(), col, execution_options, pre)?
 }
 
 #[cfg(feature = "src_oracle")]

@@ -1,5 +1,11 @@
 //! This module contains transport definitions for the sources and destinations implemented in ConnectorX.
 
+#[cfg(all(
+    feature = "dst_arrow",
+    any(feature = "src_db2", feature = "src_odbc", feature = "src_sybase")
+))]
+#[macro_use]
+mod odbc_arrow_common;
 #[cfg(all(feature = "src_bigquery", feature = "dst_arrow"))]
 mod bigquery_arrow;
 #[cfg(all(feature = "src_bigquery", feature = "dst_arrow"))]
@@ -10,6 +16,10 @@ mod clickhouse_arrow;
 mod clickhouse_arrowstream;
 #[cfg(all(feature = "src_csv", feature = "dst_arrow"))]
 mod csv_arrow;
+#[cfg(all(feature = "src_db2", feature = "dst_arrow"))]
+mod db2_arrow;
+#[cfg(all(feature = "src_db2", feature = "dst_arrow"))]
+mod db2_arrowstream;
 #[cfg(all(feature = "src_dummy", feature = "dst_arrow"))]
 mod dummy_arrow;
 #[cfg(all(feature = "src_dummy", feature = "dst_arrow"))]
@@ -22,6 +32,10 @@ mod mssql_arrowstream;
 mod mysql_arrow;
 #[cfg(all(feature = "src_mysql", feature = "dst_arrow"))]
 mod mysql_arrowstream;
+#[cfg(all(feature = "src_odbc", feature = "dst_arrow"))]
+mod odbc_arrow;
+#[cfg(all(feature = "src_odbc", feature = "dst_arrow"))]
+mod odbc_arrowstream;
 #[cfg(all(feature = "src_oracle", feature = "dst_arrow"))]
 mod oracle_arrow;
 #[cfg(all(feature = "src_oracle", feature = "dst_arrow"))]
@@ -34,6 +48,10 @@ mod postgres_arrowstream;
 mod sqlite_arrow;
 #[cfg(all(feature = "src_sqlite", feature = "dst_arrow"))]
 mod sqlite_arrowstream;
+#[cfg(all(feature = "src_sybase", feature = "dst_arrow"))]
+mod sybase_arrow;
+#[cfg(all(feature = "src_sybase", feature = "dst_arrow"))]
+mod sybase_arrowstream;
 #[cfg(all(feature = "src_trino", feature = "dst_arrow"))]
 mod trino_arrow;
 #[cfg(all(feature = "src_trino", feature = "dst_arrow"))]
@@ -75,6 +93,13 @@ pub use mysql_arrowstream::{
     MySQLArrowTransport as MySQLArrowStreamTransport,
     MySQLArrowTransportError as MySQLArrowStreamTransportError,
 };
+#[cfg(all(feature = "src_odbc", feature = "dst_arrow"))]
+pub use odbc_arrow::{OdbcArrowTransport, OdbcArrowTransportError};
+#[cfg(all(feature = "src_odbc", feature = "dst_arrow"))]
+pub use odbc_arrowstream::{
+    OdbcArrowTransport as OdbcArrowStreamTransport,
+    OdbcArrowTransportError as OdbcArrowStreamTransportError,
+};
 #[cfg(all(feature = "src_oracle", feature = "dst_arrow"))]
 pub use oracle_arrow::{OracleArrowTransport, OracleArrowTransportError};
 #[cfg(all(feature = "src_oracle", feature = "dst_arrow"))]
@@ -96,10 +121,25 @@ pub use sqlite_arrowstream::{
     SQLiteArrowTransport as SQLiteArrowStreamTransport,
     SQLiteArrowTransportError as SQLiteArrowStreamTransportError,
 };
+#[cfg(all(feature = "src_sybase", feature = "dst_arrow"))]
+pub use sybase_arrow::{SybaseArrowTransport, SybaseArrowTransportError};
+#[cfg(all(feature = "src_sybase", feature = "dst_arrow"))]
+pub use sybase_arrowstream::{
+    SybaseArrowTransport as SybaseArrowStreamTransport,
+    SybaseArrowTransportError as SybaseArrowStreamTransportError,
+};
 #[cfg(all(feature = "src_trino", feature = "dst_arrow"))]
 pub use trino_arrow::{TrinoArrowTransport, TrinoArrowTransportError};
 #[cfg(all(feature = "src_trino", feature = "dst_arrow"))]
 pub use trino_arrowstream::{
     TrinoArrowTransport as TrinoArrowStreamTransport,
     TrinoArrowTransportError as TrinoArrowStreamTransportError,
+};
+
+#[cfg(all(feature = "src_db2", feature = "dst_arrow"))]
+pub use db2_arrow::{Db2ArrowTransport, Db2ArrowTransportError};
+#[cfg(all(feature = "src_db2", feature = "dst_arrow"))]
+pub use db2_arrowstream::{
+    Db2ArrowTransport as Db2ArrowStreamTransport,
+    Db2ArrowTransportError as Db2ArrowStreamTransportError,
 };

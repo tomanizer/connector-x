@@ -5,15 +5,25 @@ format: jb-book
 root: intro
 
 chapters:
+  - file: fork/index
+    sections:
+    - file: fork/reconciliation
+    - file: fork/operations
+    - file: fork/evaluation
+    - file: fork/decisions
   - file: install
   - file: api
+  - file: benchmarks
   - file: databases
     sections:
     - file: databases/bigquery
+    - file: databases/db2
     - file: databases/mssql
     - file: databases/mysql
+    - file: databases/odbc
     - file: databases/oracle
     - file: databases/postgres
     - file: databases/sqlite
+    - file: databases/sybase
     - file: databases/clickhouse
   - file: freq_questions

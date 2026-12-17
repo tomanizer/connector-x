@@ -71,6 +71,7 @@ fed_exec = ["connectorx/fed_exec"]
 nbstr = []
 # Database source bundle, paired with the `dsts` destination bundle.
 srcs = [
+  "connectorx/src_odbc", "connectorx/src_db2", "connectorx/src_sybase",
   "connectorx/src_postgres",
   "connectorx/src_redshift",
   "connectorx/src_mysql",

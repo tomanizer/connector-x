@@ -229,6 +229,33 @@ pub fn get_arrow(
             );
             dispatcher.run()?;
         }
+        #[cfg(feature = "src_sybase")]
+        SourceType::Sybase => {
+            destination = crate::sources::sybase::sybase_get_arrow(
+                &source_conn.conn,
+                origin_query,
+                queries,
+                pre_execution_queries,
+            )?;
+        }
+        #[cfg(feature = "src_db2")]
+        SourceType::Db2 => {
+            destination = crate::sources::db2::db2_get_arrow(
+                &source_conn.conn,
+                origin_query,
+                queries,
+                pre_execution_queries,
+            )?;
+        }
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            destination = crate::sources::odbc::odbc_get_arrow(
+                &source_conn.conn,
+                origin_query,
+                queries,
+                pre_execution_queries,
+            )?;
+        }
         #[cfg(feature = "src_oracle")]
         SourceType::Oracle => {
             let source = OracleSource::new(&source_conn.conn[..], queries.len())?;
@@ -306,7 +333,7 @@ pub fn new_record_batch_iter(
     origin_query: Option<String>,
     queries: &[CXQuery<String>],
     batch_size: usize,
-    // Only the Postgres and MySQL record batch iterators run pre-execution queries.
+    // The ODBC-family, Postgres and MySQL record batch iterators run pre-execution queries.
     #[cfg_attr(
         not(any(feature = "src_postgres", feature = "src_mysql")),
         allow(unused_variables)
@@ -316,6 +343,30 @@ pub fn new_record_batch_iter(
     debug!("Protocol: {}", source_conn.proto);
 
     match source_conn.ty {
+        #[cfg(feature = "src_sybase")]
+        SourceType::Sybase => crate::sources::sybase::sybase_record_batch_iter(
+            &source_conn.conn,
+            origin_query,
+            queries,
+            batch_size,
+            pre_execution_queries,
+        )?,
+        #[cfg(feature = "src_db2")]
+        SourceType::Db2 => crate::sources::db2::db2_record_batch_iter(
+            &source_conn.conn,
+            origin_query,
+            queries,
+            batch_size,
+            pre_execution_queries,
+        )?,
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => crate::sources::odbc::odbc_record_batch_iter(
+            &source_conn.conn,
+            origin_query,
+            queries,
+            batch_size,
+            pre_execution_queries,
+        )?,
         #[cfg(feature = "src_postgres")]
         SourceType::Postgres => postgres_record_batch_iter(
             source_conn,
