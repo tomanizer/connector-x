@@ -50,8 +50,7 @@ pub fn read_sql<'py>(
             let origin_query = Some(part.query.clone());
             let part: PartitionQuery = part.into();
             let part = part.with_pre_execution_queries(pre_execution_queries.as_deref());
-            let queries =
-                partition(&part, &source_conn).map_err(ConnectorXPythonError::from)?;
+            let queries = partition(&part, &source_conn).map_err(ConnectorXPythonError::from)?;
             (queries, origin_query)
         }
         (Some(_), Some(_)) => throw!(PyValueError::new_err(
