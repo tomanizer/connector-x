@@ -25,7 +25,6 @@ import math
 import multiprocessing as mp
 import os
 import platform
-import queue as queue_module
 import statistics
 import subprocess
 import sys
@@ -566,7 +565,7 @@ def run_worker(
     iterations: int,
     warmups: int,
     partition_num: int,
-    queue: Any,
+    sender: Any,
 ) -> None:
     route = RouteSpec(**route_payload)
     case = Case(**case_payload)
@@ -595,7 +594,7 @@ def run_worker(
                 best_elapsed = elapsed
                 best_summary = summary
 
-        queue.put(
+        sender.send(
             {
                 "ok": True,
                 "iterations": samples,
@@ -604,7 +603,7 @@ def run_worker(
             }
         )
     except BaseException as exc:  # pragma: no cover - exercised by live routes.
-        queue.put(
+        sender.send(
             {
                 "ok": False,
                 "error": str(exc),
@@ -625,7 +624,7 @@ def run_route_in_child(
     # ODBC drivers are C libraries and may not be fork-safe after prepare has
     # initialized driver-manager state in the parent process.
     context = mp.get_context("spawn")
-    queue = context.Queue()
+    receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
         target=run_worker,
         args=(
@@ -634,34 +633,42 @@ def run_route_in_child(
             iterations,
             warmups,
             partition_num,
-            queue,
+            sender,
         ),
     )
     started_at = datetime.now(timezone.utc)
-    process.start()
-    process.join(timeout_secs if timeout_secs and timeout_secs > 0 else None)
-    finished_at = datetime.now(timezone.utc)
+    deadline = time.monotonic() + timeout_secs if timeout_secs and timeout_secs > 0 else None
+    payload = None
+    with receiver:
+        with sender:
+            process.start()
+        # Drain before joining. Closing the parent's writer also makes a
+        # crashed child observable as EOF when no timeout was requested.
+        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        if receiver.poll(remaining):
+            try:
+                payload = receiver.recv()
+            except (EOFError, OSError):
+                pass
+    process.join(None if deadline is None else max(0, deadline - time.monotonic()))
     if process.is_alive():
         process.terminate()
         process.join(10)
-        return {
+        if process.is_alive():
+            process.kill()
+            process.join()
+        payload = {
             "ok": False,
             "error": f"route timed out after {timeout_secs}s",
             "traceback": None,
-            "started_at": started_at.isoformat(),
-            "finished_at": finished_at.isoformat(),
-            "exit_code": process.exitcode,
         }
-
-    payload: dict[str, Any]
-    try:
-        payload = queue.get_nowait()
-    except queue_module.Empty:
+    elif payload is None or process.exitcode:
         payload = {
             "ok": False,
-            "error": f"worker exited without a result; exit code {process.exitcode}",
+            "error": f"worker failed to return a complete result, exit code {process.exitcode}",
             "traceback": None,
         }
+    finished_at = datetime.now(timezone.utc)
     payload["started_at"] = started_at.isoformat()
     payload["finished_at"] = finished_at.isoformat()
     payload["exit_code"] = process.exitcode
