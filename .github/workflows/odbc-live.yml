@@ -44,7 +44,7 @@ jobs:
       - name: Install ODBC dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev freetds-bin freetds-dev pkg-config libssl-dev libkrb5-dev libclang-dev
+          sudo apt-get install -y unixodbc unixodbc-dev tdsodbc odbc-postgresql freetds-bin freetds-dev pkg-config libssl-dev libkrb5-dev libclang-dev
           {
             echo "### ODBC live coverage"
             echo "- Requested backend: \`${{ inputs.backend }}\`"
@@ -75,16 +75,16 @@ jobs:
         run: |
           set -euo pipefail
           if ! grep -q 'src_sybase' connectorx/Cargo.toml; then
-            echo "src_sybase is not present on this branch; skipping."
-            echo "- Sybase live: skipped because src_sybase is absent." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "src_sybase is not present on this branch; requested coverage unavailable."
+            echo "- Sybase live: failed because src_sybase is absent." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           if [ -z "${SYBASE_URL:-}" ] && [ -z "${SYBASE_ODBC_CONN:-}" ]; then
             echo "::error::Set SYBASE_URL and/or SYBASE_ODBC_CONN repository secrets to run explicitly requested live Sybase tests."
             echo "- Sybase live: failed before tests because SYBASE_URL and SYBASE_ODBC_CONN are both missing." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          cargo test --locked -p connectorx --no-default-features --features "src_sybase dst_arrow fptr" --test test_sybase -- --nocapture
+          python3 scripts/odbc_gate.py sybase configured
           echo "- Sybase live: exercised against configured secret-backed ODBC driver." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run live Db2 tests
@@ -93,16 +93,16 @@ jobs:
         run: |
           set -euo pipefail
           if ! grep -q 'src_db2' connectorx/Cargo.toml; then
-            echo "src_db2 is not present on this branch; skipping."
-            echo "- Db2 live: skipped because src_db2 is absent." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "src_db2 is not present on this branch; requested coverage unavailable."
+            echo "- Db2 live: failed because src_db2 is absent." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           if [ -z "${DB2_URL:-}" ] && [ -z "${DB2_ODBC_CONN:-}" ]; then
             echo "::error::Set DB2_URL and/or DB2_ODBC_CONN repository secrets to run explicitly requested live Db2 tests."
             echo "- Db2 live: failed before tests because DB2_URL and DB2_ODBC_CONN are both missing." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          cargo test --locked -p connectorx --no-default-features --features "src_db2 dst_arrow fptr" --test test_db2 -- --nocapture
+          python3 scripts/odbc_gate.py db2 configured
           echo "- Db2 live: exercised against configured secret-backed ODBC driver." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run live generic ODBC tests
@@ -111,16 +111,16 @@ jobs:
         run: |
           set -euo pipefail
           if ! grep -q 'src_odbc' connectorx/Cargo.toml; then
-            echo "src_odbc is not present on this branch; skipping."
-            echo "- Generic ODBC live: skipped because src_odbc is absent." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "src_odbc is not present on this branch; requested coverage unavailable."
+            echo "- Generic ODBC live: failed because src_odbc is absent." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           if [ -z "${ODBC_TEST_QUERY:-}" ] || { [ -z "${ODBC_URL:-}" ] && [ -z "${ODBC_CONN:-}" ]; }; then
             echo "::error::Set ODBC_TEST_QUERY plus ODBC_URL and/or ODBC_CONN repository secrets to run explicitly requested live generic ODBC tests."
             echo "- Generic ODBC live: failed before tests because ODBC_TEST_QUERY and/or both ODBC_URL and ODBC_CONN are missing." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          cargo test --locked -p connectorx --no-default-features --features "src_odbc dst_arrow fptr" --test test_odbc -- --nocapture --test-threads=1
+          python3 scripts/odbc_gate.py odbc configured
           echo "- Generic ODBC live: exercised against configured secret-backed ODBC driver." >> "$GITHUB_STEP_SUMMARY"
 
   live-postgres-odbc:
@@ -156,5 +156,5 @@ jobs:
 
       - name: Run generic ODBC tests against PostgreSQL
         run: |
-          cargo test --locked -p connectorx --no-default-features --features "src_odbc dst_arrow fptr" --test test_odbc -- --nocapture --test-threads=1
+          python3 scripts/odbc_gate.py odbc live
           echo "- Generic ODBC PostgreSQL testcontainer: exercised through psqlODBC and Docker testcontainers." >> "$GITHUB_STEP_SUMMARY"

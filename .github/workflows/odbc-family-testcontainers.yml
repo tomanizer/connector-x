@@ -43,7 +43,7 @@ jobs:
           rustc -Vv
           df -h /
           odbcinst -j
-          dpkg-query -W unixodbc
+          dpkg-query -W unixodbc tdsodbc freetds-bin
           python3 scripts/odbc_gate.py sybase live
       - if: always()
         run: docker image ls --digests --format '{{.Repository}} {{.Tag}} {{.Digest}}'
@@ -83,6 +83,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/db2"
           curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz -o "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
+          sha256sum "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
           tar -xzf "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" -C "$RUNNER_TEMP/db2"
           # unixODBC on 64-bit Linux needs libdb2o.so (64-bit SQLLEN); libdb2.so
           # fails with SQLLEN conversion errors.
@@ -98,6 +99,11 @@ jobs:
           rustc -Vv
           df -h /
           odbcinst -j
+          if test -x "$RUNNER_TEMP/db2/clidriver/bin/db2level"; then
+            "$RUNNER_TEMP/db2/clidriver/bin/db2level"
+          else
+            sha256sum "$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
+          fi
           dpkg-query -W unixodbc
           python3 scripts/odbc_gate.py db2 live
       - if: always()

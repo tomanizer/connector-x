@@ -10,9 +10,11 @@ SUMMARY = re.compile(
 )
 
 
-def run(target, features, minimum, live):
+def run(target, features, minimum, live, selected=()):
     command = ["cargo", "test", "--locked", "-p", "connectorx", "--no-default-features",
                "--features", features, "--test", target, "--", "--nocapture", "--test-threads=1"]
+    if selected:
+        command.extend(["--exact", *selected])
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
@@ -26,7 +28,7 @@ def run(target, features, minimum, live):
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
             print(line, file=out)
-    if result.returncode or failed or ignored or measured or filtered or passed < minimum or (live and skipped):
+    if result.returncode or failed or ignored or measured or (filtered and not selected) or passed < minimum or (live and skipped):
         for name in re.findall(r"^\s*(test_[a-z0-9_]+)\s*$", output, re.M):
             print("Failed test", name)
         for path in re.findall(r"panicked at ((?:connectorx/)?(?:tests|src)/[a-z0-9_/]+\.rs:\d+:\d+)", output):
@@ -42,8 +44,22 @@ if __name__ == "__main__":
     backend, mode = sys.argv[1:]
     minimum = {"odbc": 23, "db2": 21, "sybase": 29}[backend]
     live = mode == "live"
+    if mode == "configured":
+        # Only request operations for which a connection is explicitly supplied.
+        raw = "ODBC_CONN" if backend == "odbc" else backend.upper() + "_ODBC_CONN"
+        selected = []
+        if os.environ.get(raw):
+            selected.append("test_odbc_arrow_route_with_raw_conn" if backend == "odbc"
+                            else f"test_{backend}_arrow_basic_types")
+        if os.environ.get(backend.upper() + "_URL"):
+            selected.append(f"test_{backend}_get_arrow_route")
+        if not selected:
+            raise SystemExit("No configured fixture")
+        os.environ["CONNECTORX_FAIL_ON_SKIP"] = "1"
+        run("test_" + backend, f"src_{backend} dst_arrow fptr", len(selected), True, selected)
+        raise SystemExit(0)
     if mode not in ("live", "offline"):
-        raise SystemExit("expected live or offline")
+        raise SystemExit("expected live, configured or offline")
     features = f"src_{backend} dst_arrow fptr"
     if live:
         os.environ[f"CONNECTORX_{backend.upper()}_TESTCONTAINER"] = "1"

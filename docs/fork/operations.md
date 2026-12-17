@@ -52,7 +52,8 @@ Use [AGENTS.md](https://github.com/tomanizer/connector-x/blob/main/AGENTS.md) fo
   maturin 0.14.15 despite the 1.x build requirement. Use 3.11–3.14 for
   candidate development and qualify each version before distribution.
   Pinned upstream moved development to uv and requires Python 3.11 or
-  newer. The disabled M0 release matrix is historical. Keep it disabled.
+  newer for development. The fork keeps the M0 Python 3.10 runtime floor
+  with a separate wheel check. The disabled M0 release matrix is historical. Keep it disabled.
 
 ## Build and control an internal wheel
 
