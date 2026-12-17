@@ -1072,6 +1072,27 @@ macro_rules! ensure_column {
 }
 
 impl OdbcColumn {
+    #[cfg(feature = "dst_arrow")]
+    fn append_piecewise_row(&mut self, row: &mut Self) -> anyhow::Result<()> {
+        // Move the payload, retaining the one-row vector for the next fetch.
+        match row {
+            Self::Bytes(v) => self.ensure_bytes().append(v),
+            Self::NullableU8(v) => self.ensure_nullable_u8().append(v),
+            Self::NullableI8(v) => self.ensure_nullable_i8().append(v),
+            Self::NullableI16(v) => self.ensure_nullable_i16().append(v),
+            Self::NullableI32(v) => self.ensure_nullable_i32().append(v),
+            Self::NullableI64(v) => self.ensure_nullable_i64().append(v),
+            Self::NullableF32(v) => self.ensure_nullable_f32().append(v),
+            Self::NullableF64(v) => self.ensure_nullable_f64().append(v),
+            Self::NullableBool(v) => self.ensure_nullable_bool().append(v),
+            Self::NullableDate(v) => self.ensure_nullable_date().append(v),
+            Self::NullableTime(v) => self.ensure_nullable_time().append(v),
+            Self::NullableTimestamp(v) => self.ensure_nullable_timestamp().append(v),
+            _ => return Err(anyhow!("unsupported piecewise row buffer")),
+        }
+        Ok(())
+    }
+
     fn replace_from_slice<E>(
         &mut self,
         column: AnySlice<'_>,
@@ -3417,6 +3438,22 @@ mod tests {
     #[cfg(feature = "dst_arrow")]
     #[test]
     fn piecewise_lob_strategy_only_selects_long_or_unknown_variable_columns() {
+        #[cfg(feature = "src_sybase")]
+        assert!(uses_piecewise_lobs(
+            OdbcLobStrategy::Piecewise,
+            &[crate::sources::sybase::SybaseTypeSystem::Binary(false)],
+            &[DataType::LongVarbinary {
+                length: NonZeroUsize::new(128)
+            }],
+            1024,
+        ));
+        // ASE binds IMAGE through a text buffer for FreeTDS hex.
+        assert!(uses_piecewise_lobs(
+            OdbcLobStrategy::Piecewise,
+            &[TestType::Text],
+            &[DataType::LongVarbinary { length: None }],
+            1024,
+        ));
         assert!(!uses_piecewise_lobs(
             OdbcLobStrategy::Bounded,
             &[TestType::Text],
@@ -5242,7 +5279,20 @@ fn is_piecewise_lob_candidate<TS>(ty: TS, data_type: DataType, max_str_len: usiz
 where
     TS: OdbcTypePolicy,
 {
+    // FreeTDS exposes IMAGE as binary metadata but returns hex via SQL_C_CHAR.
+    // Select SQLGetData by the reported type before considering the binding.
+    if matches!(data_type, DataType::LongVarbinary { .. }) {
+        return true;
+    }
     match ty.buffer_desc(max_str_len) {
+        BufferDesc::Text { .. }
+            if matches!(
+                data_type,
+                DataType::Varbinary { .. } | DataType::Binary { .. }
+            ) =>
+        {
+            optional_len_exceeds(data_type.column_size(), 2, max_str_len)
+        }
         BufferDesc::Text { .. } => text_lob_exceeds_bound(data_type, max_str_len),
         BufferDesc::WText { .. } => wide_text_lob_exceeds_bound(data_type, max_str_len),
         BufferDesc::Binary { .. } => binary_lob_exceeds_bound(data_type, max_str_len),
@@ -5657,18 +5707,33 @@ where
 {
     let mut remaining = MAX_BATCH_BUFFER_BYTES;
     let mut columns = empty_owned_columns(schema.len());
+    let mut pending = empty_owned_columns(schema.len());
     let mut nrows = 0usize;
+    let mut flush = |columns: &[OdbcColumn], count| {
+        let batch = build_owned_record_batch::<TS, E>(
+            columns,
+            names,
+            schema,
+            count,
+            replace_invalid_utf8,
+            Arc::clone(&arrow_schema),
+        )?;
+        emit_batch(batch)
+    };
 
     while !should_cancel() {
         let Some(mut row) = cursor.next_row()? else {
             break;
         };
-        for (col_index, (&ty, column)) in schema.iter().zip(&mut columns).enumerate() {
-            remaining = remaining
+        // SQLGetData cannot rewind. Budget one pending row separately so its
+        // validity never depends on the size of the preceding rows.
+        let mut row_remaining = MAX_BATCH_BUFFER_BYTES;
+        for (col_index, (&ty, column)) in schema.iter().zip(&mut pending).enumerate() {
+            row_remaining = row_remaining
                 .checked_sub(32)
                 .ok_or_else(|| anyhow!("piecewise row exceeds budget"))?;
             fetch_piecewise_cell::<TS, E>(
-                remaining,
+                row_remaining,
                 &should_cancel,
                 &mut row,
                 column,
@@ -5678,24 +5743,28 @@ where
                 nrows,
                 replace_invalid_utf16,
             )?;
-            if let Some(Some(bytes)) = column.bytes(nrows) {
-                remaining = remaining
+            if let Some(Some(bytes)) = column.bytes(0) {
+                row_remaining = row_remaining
                     .checked_sub(bytes.len())
-                    .ok_or_else(|| anyhow!("piecewise batch exceeds budget"))?;
+                    .ok_or_else(|| anyhow!("piecewise row exceeds budget"))?;
             }
         }
+        let row_bytes = MAX_BATCH_BUFFER_BYTES - row_remaining;
+        if row_bytes > remaining {
+            if !flush(&columns, nrows)? {
+                return Ok(());
+            }
+            remaining = MAX_BATCH_BUFFER_BYTES;
+            columns = empty_owned_columns(schema.len());
+            nrows = 0;
+        }
+        for (column, cell) in columns.iter_mut().zip(&mut pending) {
+            column.append_piecewise_row(cell)?;
+        }
+        remaining -= row_bytes;
         nrows += 1;
-
-        if nrows >= batch_size || remaining < MAX_BATCH_BUFFER_BYTES / 2 {
-            let record_batch = build_owned_record_batch::<TS, E>(
-                &columns,
-                names,
-                schema,
-                nrows,
-                replace_invalid_utf8,
-                Arc::clone(&arrow_schema),
-            )?;
-            if !emit_batch(record_batch)? {
+        if nrows >= batch_size || remaining <= MAX_BATCH_BUFFER_BYTES / 2 {
+            if !flush(&columns, nrows)? {
                 return Ok(());
             }
             remaining = MAX_BATCH_BUFFER_BYTES;
@@ -5705,17 +5774,8 @@ where
     }
 
     if nrows > 0 && !should_cancel() {
-        let record_batch = build_owned_record_batch::<TS, E>(
-            &columns,
-            names,
-            schema,
-            nrows,
-            replace_invalid_utf8,
-            arrow_schema,
-        )?;
-        let _ = emit_batch(record_batch)?;
+        flush(&columns, nrows)?;
     }
-
     Ok(())
 }
 
