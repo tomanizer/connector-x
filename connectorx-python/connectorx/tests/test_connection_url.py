@@ -8,6 +8,7 @@ from .. import ConnectionUrl, rewrite_conn
 
 class FakeArrowTable:
     def __init__(self) -> None:
+        self.columns = []
         self.pandas = FakePandasFrame()
         self.to_pandas_kwargs = None
 
@@ -203,3 +204,17 @@ def test_odbc_family_arrow_stream_stays_explicit(monkeypatch) -> None:
             },
         )
     ]
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_connection_url_preserves_large_nullable_integers(monkeypatch, dtype):
+    import pandas as pd
+    import pyarrow as pa
+
+    value = 2**53 + 1 if dtype == "int64" else 2**64 - 1
+    table = pa.table({"id": pa.array([value, None], type=pa.type_for_alias(dtype))})
+    monkeypatch.setattr(cx, "_read_sql", lambda *args, **kwargs: object())
+    monkeypatch.setattr(cx, "reconstruct_arrow", lambda result: table)
+    frame = cx.read_sql("odbc:///?dsn=fixture", "select id from fixture")
+    assert int(frame["id"].iloc[0]) == value
+    assert pd.isna(frame["id"].iloc[1])

@@ -60,6 +60,29 @@ _ODBC_FAMILY_SCHEMES = frozenset({"odbc", "db2", "sybase"})
 _RAW_ODBC_PREFIXES = ("driver=", "dsn=", "filedsn=", "database=")
 
 
+def _odbc_to_pandas(table: pa.Table) -> pd.DataFrame:
+    # Arrow otherwise promotes nullable integers to float64, losing bits above 2**53.
+    import pandas as pd
+    import pyarrow as pa
+
+    nullable = {
+        column.type
+        for column in table.columns
+        if column.null_count and pa.types.is_integer(column.type)
+    }
+    if not nullable:
+        return table.to_pandas(date_as_object=False, split_blocks=False)
+    dtypes = {
+        typ: pd.api.types.pandas_dtype(
+            ("UInt" if pa.types.is_unsigned_integer(typ) else "Int") + str(typ.bit_width)
+        )
+        for typ in nullable
+    }
+    return table.to_pandas(
+        date_as_object=False, split_blocks=False, types_mapper=dtypes.get
+    )
+
+
 def _is_odbc_family_conn(conn: str | ConnectionUrl) -> bool:
     if not isinstance(conn, str):
         return False
@@ -444,9 +467,7 @@ def read_sql(
                 partition_query=partition_query,
                 pre_execution_queries=pre_execution_queries,
             )
-            df = reconstruct_arrow(result).to_pandas(
-                date_as_object=False, split_blocks=False
-            )
+            df = _odbc_to_pandas(reconstruct_arrow(result))
         else:
             result = _read_sql(
                 conn,

@@ -64,6 +64,11 @@ def check(port, password, cursor):
             assert list(empty.column_names if kind == "arrow" else empty.columns) == [
                 "amount", "payload", "label", "missing"
             ]
+    integers = cx.read_sql(
+        url, "SELECT id FROM (VALUES (9007199254740993::bigint), (NULL)) t(id) ORDER BY id"
+    )
+    assert int(integers["id"].iloc[0]) == 9007199254740993
+    assert integers["id"].isna().iloc[1]
     reader = cx.read_sql(url, "SELECT generate_series(1, 100000) AS id",
                          return_type="arrow_stream", batch_size=16)
     assert reader.read_next_batch().num_rows == 16
