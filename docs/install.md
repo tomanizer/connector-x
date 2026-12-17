@@ -5,6 +5,15 @@
 For this fork follow the [internal wheel policy](fork/operations.md).
 Build from a reviewed fork commit. The index package below belongs to upstream.
 
+The fork retains the Python 3.10 runtime minimum. Use 3.11 or later for
+the uv development environment. Run `just bootstrap-python` and
+`just test-python -k test_connection_url` from the root. On Intel macOS
+set `export MACOSX_DEPLOYMENT_TARGET=10.15` or a higher supported target
+before building the entire wheel. The locked TLS framework dependency
+rejects the 10.12 default. Use an appropriate deployment target for
+other architectures. Test the exact wheel in a clean environment before
+making any compatibility claims.
+
 ### Pip for upstream
 
 The easiest way to install ConnectorX is using pip, with the following command:

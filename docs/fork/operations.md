@@ -75,6 +75,7 @@ contributor writes during sync too.
 2. From the root, build locally without any publishing credentials.
 
    ```sh
+   # For Intel macOS set MACOSX_DEPLOYMENT_TARGET per docs/install.md first.
    cd connectorx-python
    maturin build --locked --release -i python --out target/wheels
    python -m pip hash target/wheels/*.whl
