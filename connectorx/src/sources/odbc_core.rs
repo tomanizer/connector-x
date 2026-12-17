@@ -3417,6 +3417,13 @@ mod tests {
     #[cfg(feature = "dst_arrow")]
     #[test]
     fn piecewise_lob_strategy_only_selects_long_or_unknown_variable_columns() {
+        // ASE binds IMAGE through a text buffer for FreeTDS hex.
+        assert!(uses_piecewise_lobs(
+            OdbcLobStrategy::Piecewise,
+            &[TestType::Text],
+            &[DataType::LongVarbinary { length: None }],
+            1024,
+        ));
         assert!(!uses_piecewise_lobs(
             OdbcLobStrategy::Bounded,
             &[TestType::Text],

@@ -333,19 +333,26 @@ fn test_odbc_testcontainer_edge_types() {
     }
 
     let conn = test_db::postgres_odbc_url();
-    let source_conn = parse_source(&conn, None).unwrap();
-    let destination = get_arrow(
-        &source_conn,
-        None,
-        &[CXQuery::naked(
-            "select amount, created_at, event_time, payload, wide_text, nullable_text, long_text \
-             from cx_odbc_edge order by id",
-        )],
-        None,
-    )
-    .unwrap();
-
+    let queries = [CXQuery::naked(
+        "select amount, created_at, event_time, payload, wide_text, nullable_text, long_text \
+         from cx_odbc_edge order by id",
+    )];
+    // psqlODBC 18 may report a 2 GiB maximum for BYTEA. Bounded mode must
+    // reject that row before binding. Explicit piecewise mode must read it.
+    let bounded = parse_source(&conn, None).unwrap();
+    let piecewise = parse_source(&format!("{conn}&lob_strategy=piecewise"), None).unwrap();
+    let destination = get_arrow(&piecewise, None, &queries, None).unwrap();
     let mut batches = destination.arrow().unwrap();
+    match get_arrow(&bounded, None, &queries, None) {
+        Ok(result) => assert_eq!(result.arrow().unwrap(), batches),
+        Err(error) => {
+            let message = error.to_string();
+            assert!(message.contains("payload") && message.contains("67108864-byte batch limit"));
+        }
+    }
+    let mut stream = new_record_batch_iter(&piecewise, None, &queries, 2, None).unwrap();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), batches[0]);
+    assert!(stream.next_batch().is_none());
     assert_eq!(batches.len(), 1);
     let batch = batches.pop().unwrap();
     assert_eq!(batch.num_rows(), 2);
@@ -780,4 +787,31 @@ fn test_odbc_live_stream_error_and_timeout_recovery() {
     assert!((0.7..5.0).contains(&start.elapsed().as_secs_f64()));
     let mut reader = new_record_batch_iter(&conn, None, &[good], 1, None).unwrap();
     assert_eq!(reader.next_batch().unwrap().unwrap().num_rows(), 1);
+}
+
+#[test]
+fn test_odbc_piecewise_large_rows_use_separate_batches() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("LOB budget regression needs the PostgreSQL fixture");
+        return;
+    }
+    let conn = parse_source(&format!("{}&lob_strategy=piecewise", test_db::postgres_odbc_url()), None).unwrap();
+    let queries = [CXQuery::naked(
+        "select n, decode(repeat('ab', n*1048576), 'hex') as payload from (values (20),(50)) t(n) order by n",
+    )];
+    let batches = get_arrow(&conn, None, &queries, None).unwrap().arrow().unwrap();
+    assert_eq!(batches.len(), 2);
+    let mut reader = new_record_batch_iter(&conn, None, &queries, 2, None).unwrap();
+    for (expected, batch) in [20, 50].into_iter().zip(batches) {
+        assert_eq!(batch.num_rows(), 1);
+        let data = batch.column(1).as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(0);
+        assert_eq!(data.len(), expected * 1048576);
+        assert!(data.iter().all(|b| *b == 0xab));
+        assert_eq!(reader.next_batch().unwrap().unwrap(), batch);
+    }
+    assert!(reader.next_batch().is_none());
+    let huge = [CXQuery::naked("select decode(repeat('ab', 65*1048576), 'hex') as payload")];
+    assert!(get_arrow(&conn, None, &huge, None).is_err());
+    let mut reader = new_record_batch_iter(&conn, None, &huge, 2, None).unwrap();
+    assert!(reader.next_batch().unwrap().is_err());
 }
