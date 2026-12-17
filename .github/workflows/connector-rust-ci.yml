@@ -66,6 +66,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y unixodbc unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
+          python3 scripts/test_odbc_gate.py
           python3 scripts/odbc_runtime_smoke.py --summary "$GITHUB_STEP_SUMMARY"
       - name: Individual and combined features
         run: |
@@ -86,10 +87,12 @@ jobs:
   python-consumers:
     runs-on: ubuntu-latest
     timeout-minutes: 70
+    env:
+      RAYON_NUM_THREADS: 12
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        python: ["3.10", "3.11", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -105,8 +108,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
           dpkg-query -W unixodbc-dev odbc-postgresql
-          uv sync --frozen
-          uv run --frozen maturin build --locked --compatibility linux -i .venv/bin/python --out "$RUNNER_TEMP/wheels"
+          if [[ "${{ matrix.python }}" == "3.10" ]]; then
+            uv venv --python 3.10
+            uv pip install maturin==1.16.0 psycopg2-binary==2.9.13 pyarrow==22.0.0 pandas==2.3.3 polars==1.35.2 pytest==9.0.2
+          else
+            uv sync --frozen
+          fi
+          .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out "$RUNNER_TEMP/wheels"
           sha256sum "$RUNNER_TEMP"/wheels/*.whl Cargo.lock ../Cargo.lock
           uv pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
           cd "$RUNNER_TEMP"
@@ -114,8 +122,9 @@ jobs:
       - name: URL and dispatch regressions
         working-directory: connectorx-python
         run: |
-          uv run --frozen maturin develop --uv --locked
-          uv run --frozen pytest -q connectorx/tests/test_connection_url.py
+          source .venv/bin/activate
+          maturin develop --uv --locked
+          python -m pytest -q connectorx/tests/test_connection_url.py
 
   connector-rust:
     name: connector-rust (ubuntu-latest)
