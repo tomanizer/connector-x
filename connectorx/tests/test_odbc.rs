@@ -795,22 +795,36 @@ fn test_odbc_piecewise_large_rows_use_separate_batches() {
         test_db::skip("LOB budget regression needs the PostgreSQL fixture");
         return;
     }
-    let conn = parse_source(&format!("{}&lob_strategy=piecewise", test_db::postgres_odbc_url()), None).unwrap();
+    let conn = parse_source(
+        &format!("{}&lob_strategy=piecewise", test_db::postgres_odbc_url()),
+        None,
+    )
+    .unwrap();
     let queries = [CXQuery::naked(
         "select n, decode(repeat('ab', n*1048576), 'hex') as payload from (values (20),(50)) t(n) order by n",
     )];
-    let batches = get_arrow(&conn, None, &queries, None).unwrap().arrow().unwrap();
+    let batches = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
     assert_eq!(batches.len(), 2);
     let mut reader = new_record_batch_iter(&conn, None, &queries, 2, None).unwrap();
     for (expected, batch) in [20, 50].into_iter().zip(batches) {
         assert_eq!(batch.num_rows(), 1);
-        let data = batch.column(1).as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(0);
+        let data = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap()
+            .value(0);
         assert_eq!(data.len(), expected * 1048576);
         assert!(data.iter().all(|b| *b == 0xab));
         assert_eq!(reader.next_batch().unwrap().unwrap(), batch);
     }
     assert!(reader.next_batch().is_none());
-    let huge = [CXQuery::naked("select decode(repeat('ab', 65*1048576), 'hex') as payload")];
+    let huge = [CXQuery::naked(
+        "select decode(repeat('ab', 65*1048576), 'hex') as payload",
+    )];
     assert!(get_arrow(&conn, None, &huge, None).is_err());
     let mut reader = new_record_batch_iter(&conn, None, &huge, 2, None).unwrap();
     assert!(reader.next_batch().unwrap().is_err());

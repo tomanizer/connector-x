@@ -1063,6 +1063,25 @@ fn test_sybase_testcontainer_binary_image_piecewise_lob_path() {
         "select fixed_bytes, variable_bytes, image_bytes, row_version \
          from dbo.cx_odbc_binary_edge order by id",
     )];
+    // Require the metadata which selects SQLGetData in this regression.
+    // A driver exposing only short buffers would otherwise test bounded mode twice.
+    {
+        let probe = environment()
+            .unwrap()
+            .connect_with_connection_string(
+                &test_db::sybase_odbc_conn(),
+                ConnectionOptions::default(),
+            )
+            .unwrap();
+        let mut cursor = probe
+            .execute(queries[0].as_str(), (), Some(10))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            cursor.col_data_type(3).unwrap(),
+            odbc_api::DataType::LongVarbinary { .. }
+        ));
+    }
     let destination = get_arrow(&source_conn, None, &queries, None).unwrap();
 
     let mut batches = destination.arrow().unwrap();
