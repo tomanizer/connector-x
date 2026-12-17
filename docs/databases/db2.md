@@ -1,5 +1,7 @@
 # IBM Db2
 
+> **Experimental fork.** Multi-query Arrow and Arrow Stream reads combine partitions into one UNION ALL on a single connection. Validate CTE and isolation clause semantics. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
+
 ## Protocol
 
 * `binary`: ConnectorX uses the same public protocol label as other sources, but the Db2 implementation currently reads through ODBC block cursors.
@@ -142,7 +144,7 @@ The initial DB2-specific policy is:
 
 Db2 narrow text buffers are decoded as UTF-8 and wide-character buffers are decoded as UTF-16. Invalid sequences are errors by default and report source, column name, row index, and byte offset. Add `replace_invalid_utf8=true` or `replace_invalid_utf16=true` to the Db2 URL only for explicit replacement-character compatibility. Configure the Db2 CLI/ODBC driver to return narrow text as UTF-8 when selecting through non-wide character buffers.
 
-`DB2_MAX_STR_LEN` bounds the per-cell buffer used for text, binary, decimal-as-text, CLOB, DBCLOB, XML, and BLOB values on the default path. ConnectorX detects ODBC truncation indicators and returns an error asking you to raise `DB2_MAX_STR_LEN` or cast/substr the column. For Arrow table and Arrow stream reads, `lob_strategy=piecewise` or `DB2_LOB_STRATEGY=piecewise` fetches detected long or unknown-size text/binary families with `SQLGetData` instead. That path keeps a 64 MiB per-cell hard limit and may be slower; use explicit casts such as `xmlserialize(... as varchar(n))`, `substr(clob_col, ...)`, or driver-supported LOB windows when the selected value should stay bounded.
+`DB2_MAX_STR_LEN` sets a fallback buffer width used for text, binary, decimal-as-text, CLOB, DBCLOB, XML, and BLOB values on the default path. ConnectorX detects ODBC truncation indicators and returns an error asking you to raise `DB2_MAX_STR_LEN` or cast/substr the column. For Arrow table and Arrow stream reads, `lob_strategy=piecewise` or `DB2_LOB_STRATEGY=piecewise` fetches detected long or unknown-size text/binary families with `SQLGetData` instead. That path keeps a 64 MiB per-cell hard limit and may be slower; use explicit casts such as `xmlserialize(... as varchar(n))`, `substr(clob_col, ...)`, or driver-supported LOB windows when the selected value should stay bounded.
 
 See the ODBC-family type matrix in `docs/databases/odbc.md` for the shared runtime mapping, strict unknown-type handling, fallback opt-in, and truncation behavior.
 
@@ -192,7 +194,7 @@ The ODBC reader fetches rows in batches and binds primitive columns with typed O
 The defaults are tuned for throughput over small memory use:
 
 * `DB2_BATCH_SIZE`: rows per ODBC block fetch. Defaults to `1024`. Recommended range is `1024` to `16384`; hard maximum is `65536`.
-* `DB2_MAX_STR_LEN`: maximum bytes bound per cell for ODBC text and binary buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
+* `DB2_MAX_STR_LEN`: fallback width for ODBC text and binary buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
 * `DB2_MAX_CONNECTIONS`: maximum active Db2 ODBC connections per source instance. Defaults to the number of partition queries, with a minimum of `1`.
 * `DB2_LOGIN_TIMEOUT_SECS`: ODBC login timeout in seconds. Unset by default.
 * `DB2_QUERY_TIMEOUT_SECS`: ODBC statement timeout in seconds. Unset by default.
@@ -201,7 +203,7 @@ The defaults are tuned for throughput over small memory use:
 * `DB2_PROFILE`: optional Db2 planning profile, currently `qrep`/`qreplication`, `sailfish`/`idaa`, `row_tracking`, or `netezza`.
 * `DB2_REPLICATION_KEY_COLUMNS`: comma-separated replication-key column override used by the Db2 profile diagnostic layer.
 
-`DB2_BATCH_SIZE * DB2_MAX_STR_LEN` must not exceed `268435456` bytes, which caps the per-column allocation for variable-width ODBC buffers. Increase `DB2_BATCH_SIZE` for wide network latency or large scans. Set `max_connections=N` on the Db2 URL, or `DB2_MAX_CONNECTIONS`, when partition count is higher than the number of server connections you want ConnectorX to hold concurrently. Set `login_timeout_secs=N`, `query_timeout_secs=N`, or `lob_strategy=piecewise` on the Db2 URL for source-specific behavior, or use the matching environment variables as defaults. Increase `DB2_MAX_STR_LEN` when selected character, decimal, or binary columns can exceed the default bound; lower `DB2_BATCH_SIZE` when raising `DB2_MAX_STR_LEN` for large LOB cells.
+`DB2_BATCH_SIZE * DB2_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. Driver-reported widths can exceed this budget (see [#127](https://github.com/tomanizer/connector-x/issues/127)). Increase `DB2_BATCH_SIZE` for wide network latency or large scans. Set `max_connections=N` on the Db2 URL, or `DB2_MAX_CONNECTIONS`, when partition count is higher than the number of server connections you want ConnectorX to hold concurrently. Set `login_timeout_secs=N`, `query_timeout_secs=N`, or `lob_strategy=piecewise` on the Db2 URL for source-specific behavior, or use the matching environment variables as defaults. Increase `DB2_MAX_STR_LEN` when selected character, decimal, or binary columns can exceed the default bound; lower `DB2_BATCH_SIZE` when raising `DB2_MAX_STR_LEN` for large LOB cells.
 If the ODBC driver reports truncation for a text, decimal, or binary value, ConnectorX returns an error instead of returning partial data.
 Arrow stream reads use the shared ODBC bounded producer queue documented in `docs/databases/odbc.md`; tune `DB2_BATCH_SIZE` and `DB2_MAX_CONNECTIONS` together to control throughput and stream memory.
 

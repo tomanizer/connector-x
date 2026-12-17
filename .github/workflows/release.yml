@@ -1,10 +1,11 @@
 name: release
 
+# Fork policy in docs/fork/operations.md. Keep this build-only even during upstream sync.
 on:
-  push:
-    branches:
-      - prerelease
-      - release
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   linux:
@@ -238,38 +239,3 @@ jobs:
           name: "odbc-runtime-${{ matrix.os }}-${{ matrix.python-version }}"
           path: "odbc-runtime-${{ matrix.os }}-${{ matrix.python-version }}.json"
           if-no-files-found: warn
-
-  upload:
-    runs-on: ubuntu-latest
-    needs: [verify]
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
-
-      - name: Setup environment
-        run: |
-          tree .
-          echo "/home/runner/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Install Twine
-        run: |
-          pip install twine
-          pip install packaging -U
-
-      - name: Upload to PyPI site
-        if: github.ref == 'refs/heads/release'
-        env:
-          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
-        run: |
-          find . -type f \( -name '*.whl' -o -name '*.tar.gz' \) -print0 | while IFS= read -r -d '' file; do
-            twine upload --non-interactive -u __token__ -p "$PYPI_TOKEN" "$file" || continue
-          done
-
-      - name: Upload to PyPI test site
-        if: github.ref == 'refs/heads/prerelease'
-        env:
-          PYPI_TEST_TOKEN: ${{ secrets.PYPI_TEST_TOKEN }}
-        run: |
-          find . -type f \( -name '*.whl' -o -name '*.tar.gz' \) -print0 | while IFS= read -r -d '' file; do
-            twine upload --non-interactive --repository-url https://test.pypi.org/legacy/ -u __token__ -p "$PYPI_TEST_TOKEN" "$file" --verbose || continue
-          done

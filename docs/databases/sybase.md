@@ -1,5 +1,7 @@
 # Sybase
 
+> **Experimental fork.** Avoid piecewise reads mixing LOBs and binary values. FreeTDS hex text can reach the output as bytes. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
+
 ## Protocol
 
 * `binary`: ConnectorX uses the same public protocol label as other sources, but the Sybase implementation currently reads through ODBC block cursors.
@@ -82,7 +84,7 @@ Sybase ODBC behavior depends on the driver stack. ConnectorX keeps the Sybase ro
 
 | Driver stack | Status | Coverage | Known behavior |
 | --- | --- | --- | --- |
-| FreeTDS through unixODBC, `TDS_Version=5.0`, ASE 16 testcontainer | Verified in live tests | Primitive typed buffers, money/decimal, temporal values, binary/image/rowversion, Unicode text, query wrapping, partitioning, and route comparison against generic ODBC | `bigtime` is commonly reported as SQL Server `TIME2`; binary-family values may arrive through text-compatible hex buffers; `money` and `smallmoney` report decimal/numeric metadata and use the decimal text-buffer path; `unichar`/`univarchar` report wide-text metadata; `unitext` should be projected with an explicit text cast when text output is required. |
+| FreeTDS through unixODBC, `TDS_Version=5.0`, ASE 16 testcontainer | Historical local tests, pending revalidation | Primitive typed buffers, money/decimal, temporal values, binary/image/rowversion, Unicode text, query wrapping, partitioning, and route comparison against generic ODBC | `bigtime` is commonly reported as SQL Server `TIME2`; binary-family values may arrive through text-compatible hex buffers; `money` and `smallmoney` report decimal/numeric metadata and use the decimal text-buffer path; `unichar`/`univarchar` report wide-text metadata; `unitext` should be projected with an explicit text cast when text output is required. |
 | FreeTDS against other ASE versions | Expected but not fully enumerated | Run the diagnostic matrix and route-comparison tests against the target server | The same policies should apply, but temporal precision, LOB display sizes, and Unicode metadata can vary by server and FreeTDS version. |
 | SAP ASE ODBC driver | Unverified | No committed live fixture yet | Expected to work when it reports standard ODBC metadata for supported Sybase types. ConnectorX does not currently claim verified behavior for SAP-specific reporting of `bigtime`, `bigdatetime`, rowversion-like `timestamp`, `unitext`, or large LOB bounds. |
 | iODBC or Windows ODBC manager with SAP/third-party drivers | Unverified | No committed live fixture yet | Validate metadata, timeout behavior, and truncation diagnostics before relying on production extraction. |
@@ -169,14 +171,14 @@ The ODBC reader fetches rows in batches and binds primitive columns with typed O
 The defaults are tuned for throughput over small memory use:
 
 * `SYBASE_BATCH_SIZE`: rows per ODBC block fetch. Defaults to `1024`. Recommended range is `1024` to `16384`; hard maximum is `65536`.
-* `SYBASE_MAX_STR_LEN`: maximum text bytes bound per cell in ODBC text buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
+* `SYBASE_MAX_STR_LEN`: fallback width for ODBC text buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
 * `SYBASE_MAX_CONNECTIONS`: maximum active Sybase ODBC connections per source instance. Defaults to the number of partition queries, with a minimum of `1`.
 * `SYBASE_LOGIN_TIMEOUT_SECS`: ODBC login timeout in seconds. Unset by default.
 * `SYBASE_QUERY_TIMEOUT_SECS`: ODBC statement timeout in seconds. Unset by default.
 * `SYBASE_LOB_STRATEGY`: `bounded` by default. Set to `piecewise` to use `SQLGetData` for detected `text`, `unitext`-cast, `image`, or other long/unknown-size text/binary columns on Arrow table/stream reads.
 * `SYBASE_TYPE_FALLBACK_TO_VARCHAR`: when `true`, map unknown or vendor-specific ODBC types to `String` instead of returning an error. Defaults to `false`.
 
-`SYBASE_BATCH_SIZE * SYBASE_MAX_STR_LEN` must not exceed `268435456` bytes, which caps the per-column allocation for variable-width ODBC buffers. Increase `SYBASE_BATCH_SIZE` for wide network latency or large scans. Set `max_connections=N` on the Sybase URL, or `SYBASE_MAX_CONNECTIONS`, when partition count is higher than the number of server connections you want ConnectorX to hold concurrently. Set `login_timeout_secs=N`, `query_timeout_secs=N`, or `lob_strategy=piecewise` on the Sybase URL for source-specific behavior, or use the matching environment variables as defaults. Increase `SYBASE_MAX_STR_LEN` only when selected character, decimal, date/time, or binary columns can exceed the default bound; lower `SYBASE_BATCH_SIZE` when raising `SYBASE_MAX_STR_LEN` for large LOB cells. The piecewise path still has a 64 MiB per-cell hard limit and is slower for affected queries because it switches that query from columnar block fetches to row-wise `SQLGetData`.
+`SYBASE_BATCH_SIZE * SYBASE_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. Driver-reported widths can exceed this budget (see [#127](https://github.com/tomanizer/connector-x/issues/127)). Increase `SYBASE_BATCH_SIZE` for wide network latency or large scans. Set `max_connections=N` on the Sybase URL, or `SYBASE_MAX_CONNECTIONS`, when partition count is higher than the number of server connections you want ConnectorX to hold concurrently. Set `login_timeout_secs=N`, `query_timeout_secs=N`, or `lob_strategy=piecewise` on the Sybase URL for source-specific behavior, or use the matching environment variables as defaults. Increase `SYBASE_MAX_STR_LEN` only when selected character, decimal, date/time, or binary columns can exceed the default bound; lower `SYBASE_BATCH_SIZE` when raising `SYBASE_MAX_STR_LEN` for large LOB cells. The piecewise path still has a 64 MiB per-cell hard limit and is slower for affected queries because it switches that query from columnar block fetches to row-wise `SQLGetData`.
 If the ODBC driver reports truncation for a text-compatible value, ConnectorX returns an error instead of returning partial data.
 Arrow stream reads use the shared ODBC bounded producer queue documented in `docs/databases/odbc.md`; tune `SYBASE_BATCH_SIZE` and `SYBASE_MAX_CONNECTIONS` together to control throughput and stream memory.
 
