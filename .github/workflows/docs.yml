@@ -46,6 +46,7 @@ jobs:
         run: touch ./docs/_build/html/.nojekyll
 
       - name: Deploy Docs 🚀
+        if: github.repository == 'sfu-db/connector-x'
         uses: JamesIves/github-pages-deploy-action@v4.8.0
         with:
           branch: gh-pages # The branch the action should deploy to.
@@ -53,6 +54,7 @@ jobs:
           clean-exclude: dev
   
   contrib-readme:
+    if: github.repository == 'sfu-db/connector-x'
     runs-on: ubuntu-latest
     name: A job to automate contrib in readme
     steps:
