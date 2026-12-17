@@ -9,7 +9,7 @@ use pyo3::pyclass;
 use pyo3::{prelude::*, IntoPyObjectExt};
 use pyo3::{PyAny, Python};
 use std::convert::TryFrom;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Python-exposed RecordBatch wrapper
 #[pyclass]
@@ -17,7 +17,7 @@ pub struct PyRecordBatch(Option<RecordBatch>);
 
 /// Python-exposed iterator over RecordBatches
 #[pyclass(module = "connectorx")]
-pub struct PyRecordBatchIterator(Box<dyn RecordBatchIterator + Send + Sync>);
+pub struct PyRecordBatchIterator(Mutex<Box<dyn RecordBatchIterator>>);
 
 #[pymethods]
 impl PyRecordBatch {
@@ -48,7 +48,11 @@ impl PyRecordBatch {
 impl PyRecordBatchIterator {
     #[throws(ConnectorXPythonError)]
     fn schema_ptr<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
-        let (rb, _) = self.0.get_schema();
+        let (rb, _) = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("stream reader failed"))?
+            .get_schema();
         let ptrs = py.detach(|| -> Result<HeadersAndPtrs, ConnectorXPythonError> {
             let rbs = vec![rb];
             Ok(to_ptrs(rbs))
@@ -64,7 +68,11 @@ impl PyRecordBatchIterator {
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
     ) -> PyResult<Option<Py<PyRecordBatch>>> {
-        match slf.0.next_batch() {
+        let iter = slf
+            .0
+            .get_mut()
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("stream reader failed"))?;
+        match py.detach(|| iter.next_batch()) {
             Some(Ok(rb)) => {
                 let wrapped = PyRecordBatch(Some(rb));
                 let py_obj = Py::new(py, wrapped)?;
@@ -111,12 +119,8 @@ pub fn get_arrow_rb_iter<'py>(
     )?;
 
     arrow_iter.prepare();
-    let py_rb_iter = PyRecordBatchIterator(unsafe {
-        std::mem::transmute::<
-            Box<dyn RecordBatchIterator>,
-            Box<dyn RecordBatchIterator + Send + Sync>,
-        >(arrow_iter)
-    });
+    // A receiver can move between threads, but cannot be shared concurrently.
+    let py_rb_iter = PyRecordBatchIterator(Mutex::new(arrow_iter));
 
     let obj: Py<PyAny> = py_rb_iter.into_py_any(py)?;
     obj.into_bound(py)

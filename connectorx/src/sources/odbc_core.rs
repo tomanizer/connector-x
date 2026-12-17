@@ -2830,6 +2830,33 @@ mod tests {
 
     #[cfg(feature = "dst_arrow")]
     #[test]
+    fn producer_error_after_batch_is_not_eof() {
+        let mut iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
+            Vec::new(),
+            Arc::new(Schema::empty()),
+            test_stream_plan(2, Arc::new(AtomicBool::new(false))),
+        );
+        iter.plan.take();
+        let sender = iter.sender.take().unwrap();
+        sender
+            .send(Ok(RecordBatch::new_empty(Arc::new(Schema::empty()))))
+            .unwrap();
+        sender
+            .send(Err(ConnectorXError::Other(anyhow!("injected"))))
+            .unwrap();
+        drop(sender);
+        assert!(iter.next_batch().unwrap().is_ok());
+        assert!(iter
+            .next_batch()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("injected"));
+        assert!(iter.next_batch().is_none());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
     fn worker_panic_is_reported_once() {
         let mut iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
             Vec::new(),
@@ -5262,10 +5289,12 @@ fn read_chunked<K: odbc_api::parameter::VarKind>(
     use odbc_api::parameter::VarCell;
     let width = std::mem::size_of::<K::Element>();
     let mut chunk = [K::ZERO; 4096];
+    let mut expected = None;
     loop {
         if cancelled() {
             return Err(anyhow!("ODBC read cancelled"));
         }
+        chunk[4095] = K::ZERO;
         let mut cell = VarCell::<_, K>::from_buffer(&mut chunk[..], Indicator::NoTotal);
         row.get_data(number, &mut cell)?;
         match cell.indicator() {
@@ -5274,7 +5303,8 @@ fn read_chunked<K: odbc_api::parameter::VarKind>(
                 return Err(anyhow!("ambiguous SQLGetData length"))
             }
             Indicator::Length(bytes) => {
-                if bytes % width != 0
+                if expected.is_some_and(|n| n != bytes)
+                    || bytes % width != 0
                     || bytes > limit.saturating_sub(std::mem::size_of_val(out.as_slice()))
                 {
                     return Err(anyhow!(
@@ -5284,6 +5314,11 @@ fn read_chunked<K: odbc_api::parameter::VarKind>(
                 let part = cell
                     .as_slice()
                     .ok_or_else(|| anyhow!("missing SQLGetData value"))?;
+                let consumed = std::mem::size_of_val(part);
+                expected = bytes.checked_sub(consumed);
+                if expected.is_none() || cell.is_complete() != (expected == Some(0)) {
+                    return Err(anyhow!("inconsistent SQLGetData length"));
+                }
                 out.try_reserve_exact(bytes / width)?;
                 out.extend_from_slice(part);
                 if cell.is_complete() {
@@ -5344,10 +5379,10 @@ where
                 row,
                 column_number,
                 &mut chars,
-                remaining,
+                remaining / 3 * 2,
                 cancelled,
             )? {
-                let mut bytes = Vec::with_capacity(chars.len().saturating_mul(2));
+                let mut bytes = Vec::with_capacity(chars.len() * 3);
                 decode_utf16_to_utf8::<E>(
                     &chars,
                     &mut bytes,

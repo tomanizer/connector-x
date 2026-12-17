@@ -46,6 +46,7 @@ mod tests {
                 "select (1",
                 "select 1 /*",
                 "select 1 for update",
+                "select 1 select 2",
             ] {
                 assert!(
                     count_query(&CXQuery::naked(bad), &dialect).is_err(),
@@ -172,7 +173,7 @@ fn split(sql: &str, dialect: OdbcSqlDialect) -> Result<(&str, &str, &str)> {
         return Err(unsupported());
     }
     let mut end = tokens.len();
-    while dialect == Db2 {
+    while dialect == Db2 && end > first {
         let n = if end >= 2
             && is(end - 2, "with")
             && ["ur", "cs", "rr", "rs"].iter().any(|k| is(end - 1, k))
@@ -197,7 +198,12 @@ fn split(sql: &str, dialect: OdbcSqlDialect) -> Result<(&str, &str, &str)> {
         end -= n;
     }
     for i in first..end {
-        if is(i, "top")
+        if (is(i, "select")
+            && i != first
+            && !["all", "union", "distinct", "except", "intersect"]
+                .iter()
+                .any(|k| is(i - 1, k)))
+            || is(i, "top")
             || is(i, "into")
             || is(i, "for")
             || is(i, "with")

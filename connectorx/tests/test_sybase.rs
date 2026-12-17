@@ -1249,6 +1249,16 @@ fn test_sybase_query_wrapping_sql_shapes() {
     assert!(part_sql.contains("SELECT * FROM ("));
     assert!(part_sql.contains("[TradeId] <= 4"));
     assert!(!part_sql.contains("ORDER BY"));
+    for rejected in [
+        "select top 4 TradeId from t",
+        "select TradeId from t order by TradeId",
+    ] {
+        assert!(count_query(&CXQuery::naked(rejected), &OdbcSqlDialect::Sybase).is_err());
+        assert!(get_partition_range_query(rejected, "TradeId", &OdbcSqlDialect::Sybase).is_err());
+        assert!(
+            single_col_partition_query(rejected, "TradeId", 1, 3, &OdbcSqlDialect::Sybase).is_err()
+        );
+    }
     assert!(part_sql.contains("1 <= CXTMPTAB_PART.TradeId"));
     assert!(part_sql.contains("CXTMPTAB_PART.TradeId < 3"));
 }
@@ -1377,7 +1387,7 @@ fn test_sybase_testcontainer_query_wrapping_nested_subquery_partition() {
              select [TradeId] as TradeId, trade_label \
              from dbo.cx_odbc_partition_edge \
              where [TradeId] is not null \
-         ) nested_q where TradeId <= 4 order by TradeId",
+         ) nested_q where TradeId <= 4",
     );
     let part = PartitionQuery::new(query.as_str(), "TradeId", None, None, 2);
     let queries = partition(&part, &source_conn).unwrap();

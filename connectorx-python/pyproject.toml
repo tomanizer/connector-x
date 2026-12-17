@@ -6,10 +6,10 @@ requires-python = ">=3.11"
 dynamic = ["version"]
 
 [project.urls]
-Homepage = "https://github.com/sfu-db/connector-x"
-Repository = "https://github.com/sfu-db/connector-x"
-Issues = "https://github.com/sfu-db/connector-x/issues"
-Documentation = "https://sfu-db.github.io/connector-x/intro.html"
+Homepage = "https://github.com/tomanizer/connector-x"
+Repository = "https://github.com/tomanizer/connector-x"
+Issues = "https://github.com/tomanizer/connector-x/issues"
+Documentation = "https://github.com/tomanizer/connector-x/tree/main/docs/fork"
 
 # Dev/CI environment only. maturin reads [project] when building wheels, so
 # none of this ends up in the published metadata.

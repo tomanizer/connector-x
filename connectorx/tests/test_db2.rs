@@ -725,8 +725,7 @@ fn test_db2_query_wrapping_sql_shapes() {
     assert!(count_sql.contains("\"select\""));
     assert!(count_sql.contains("date('2026-05-08')"));
     assert!(count_sql.contains("timestamp('2026-05-08 00:00:00')"));
-    assert!(count_sql.contains("order by trade_id"));
-    assert!(count_sql.contains("fetch first 4 rows only"));
+    assert!(count_sql.contains(query.as_str()));
 
     let range_sql =
         get_partition_range_query(query.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap();
@@ -734,15 +733,13 @@ fn test_db2_query_wrapping_sql_shapes() {
     assert!(range_sql.contains("max(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(range_sql.contains("FROM ("));
     assert!(range_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
-    assert!(range_sql.contains("order by trade_id"));
-    assert!(range_sql.contains("fetch first 4 rows only"));
+    assert!(range_sql.contains(query.as_str()));
 
     let part_sql =
         single_col_partition_query(query.as_str(), "TRADE_ID", 1, 3, &OdbcSqlDialect::Db2).unwrap();
     assert!(part_sql.contains("SELECT * FROM ("));
     assert!(part_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
-    assert!(part_sql.contains("order by trade_id"));
-    assert!(part_sql.contains("fetch first 4 rows only"));
+    assert!(part_sql.contains(query.as_str()));
     assert!(part_sql.contains("1 <= CXTMPTAB_PART.TRADE_ID"));
     assert!(part_sql.contains("CXTMPTAB_PART.TRADE_ID < 3"));
 
@@ -760,7 +757,7 @@ fn test_db2_query_wrapping_sql_shapes() {
         &OdbcSqlDialect::Db2,
     )
     .unwrap();
-    assert!(offset_part_sql.contains("order by trade_id"));
+    assert!(offset_part_sql.contains(offset_query.as_str()));
     assert!(offset_part_sql.contains("offset 1 rows"));
 
     let cte = db2_cte_partition_edge_query();

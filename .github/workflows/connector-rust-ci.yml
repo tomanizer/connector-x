@@ -1,7 +1,7 @@
 name: connector-rust-ci
 on:
   pull_request:
-    branches: [main, prerelease, m1/staging, m1/build-130]
+    branches: [main, prerelease, m1/staging]
   push:
     branches: [main]
   workflow_dispatch:
@@ -83,10 +83,44 @@ jobs:
       - name: PostgreSQL via psqlODBC
         run: python3 scripts/odbc_gate.py odbc live
 
+  python-consumers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: connectorx-python
+      - name: Build and install an isolated local wheel
+        working-directory: connectorx-python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
+          dpkg-query -W unixodbc-dev odbc-postgresql
+          uv sync --frozen
+          uv run --frozen maturin build --locked --compatibility linux -i .venv/bin/python --out "$RUNNER_TEMP/wheels"
+          sha256sum "$RUNNER_TEMP"/wheels/*.whl Cargo.lock ../Cargo.lock
+          uv pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/connectorx-python/.venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/odbc_python_smoke.py"
+      - name: URL and dispatch regressions
+        working-directory: connectorx-python
+        run: |
+          uv run --frozen maturin develop --uv --locked
+          uv run --frozen pytest -q connectorx/tests/test_connection_url.py
+
   connector-rust:
     name: connector-rust (ubuntu-latest)
-    needs: [build, connectors]
+    needs: [build, connectors, python-consumers]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.build.result }}" = success && test "${{ needs.connectors.result }}" = success
+      - run: test "${{ needs.build.result }}" = success && test "${{ needs.connectors.result }}" = success && test "${{ needs.python-consumers.result }}" = success
