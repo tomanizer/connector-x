@@ -1,6 +1,7 @@
 """Exercise an installed private wheel using a disposable loopback PostgreSQL."""
 import gc
 import os
+import resource
 import secrets
 import subprocess
 import time
@@ -16,21 +17,63 @@ def docker(*args, **kwargs):
     return subprocess.check_output(["docker", *args], text=True, **kwargs).strip()
 
 
+def sessions(cursor):
+    cursor.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+        "AND pid<>pg_backend_pid() AND backend_type='client backend'"
+    )
+    return cursor.fetchone()[0]
+
+
 def wait_for_disconnect(cursor, start):
     while time.monotonic() - start < 5:
-        cursor.execute("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend'")
-        if cursor.fetchone()[0] == 0:
+        if sessions(cursor) == 0:
             print(f"session recovery {time.monotonic() - start:.3f}s")
             return
         time.sleep(0.05)
     raise AssertionError("ODBC session still present after five seconds")
 
 
+def check_session_limit(url, cursor):
+    # More producers than permits and enough rows to fill the four-batch queue.
+    # Only the ODBC workers use the database besides our observer connection.
+    queries = [
+        f"SELECT {i}::integer AS part, 'x'::varchar(16384) AS payload "
+        "FROM generate_series(1, 1024)"
+        for i in range(16)
+    ]
+    reader = cx.read_sql(url, queries, return_type="arrow_stream", batch_size=32)
+    deadline = time.monotonic() + 10
+    peak = 0
+    while time.monotonic() < deadline:
+        peak = max(peak, sessions(cursor))
+        assert peak <= 8
+        if peak == 8:
+            break
+        time.sleep(0.05)
+    assert peak == 8
+    time.sleep(0.25)
+    assert sessions(cursor) <= 8
+    assert reader.read_next_batch().num_rows == 32
+    start = time.monotonic()
+    reader.close()
+    del reader
+    gc.collect()
+    wait_for_disconnect(cursor, start)
+    table = cx.read_sql(url, queries, return_type="arrow")
+    assert table.num_rows == 16 * 1024
+    assert set(table.column("part").to_pylist()) == set(range(16))
+    assert set(table.column("payload").to_pylist()) == {"x"}
+    wait_for_disconnect(cursor, time.monotonic())
+    print("Peak observed sessions", peak, "process peak RSS in KiB",
+          resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024 if os.uname().sysname == "Darwin" else 1))
+
+
 def check(port, password, cursor):
     url = cx.ConnectionUrl(
         backend="odbc", server="127.0.0.1", port=port, database="postgres",
         username="postgres", password=password, driver="PostgreSQL Unicode",
-        database_options={"max_connections": "1", "query_timeout_secs": "1"},
+        database_options={"max_connections": "1", "query_timeout_secs": "1", "lob_strategy": "piecewise"},
     )
     query = "SELECT amount, payload, label, missing FROM fixture"
     seed = [
@@ -78,6 +121,9 @@ def check(port, password, cursor):
     del reader
     gc.collect()
     wait_for_disconnect(cursor, start)
+    print("checking session limit", flush=True)
+    check_session_limit(url.replace("max_connections=1", "max_connections=16")
+                        .replace("query_timeout_secs=1", "query_timeout_secs=10"), cursor)
     for name, sql in (
         ("setup", "SELECT * FROM missing_fixture"),
         ("worker", ["SELECT 1 AS id", "SELECT * FROM missing_fixture"]),
@@ -102,7 +148,8 @@ def check(port, password, cursor):
 
 
 def main():
-    assert "site-packages" in Path(cx.__file__).parts
+    import connectorx.connectorx as extension
+    assert "site-packages" in Path(extension.__file__).parts
     password = secrets.token_hex(24)
     cid = docker("run", "--rm", "-d", "-p", "127.0.0.1::5432", "-e",
                  "POSTGRES_PASSWORD", "postgres:16", env=dict(os.environ, POSTGRES_PASSWORD=password))

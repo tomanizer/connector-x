@@ -2,7 +2,7 @@
 name = "connectorx" # Target file name of maturin build
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dynamic = ["version"]
 
 [project.urls]
@@ -36,6 +36,9 @@ dev = [
   "testcontainers[oracle-free,clickhouse]>=4.0,<5",
   "twine>=3.4.1,<8",
 ]
+
+[tool.uv.dependency-groups]
+dev = {requires-python = ">=3.11"}
 
 [tool.uv]
 # Don't build the Rust extension on `uv sync`; `maturin develop --uv` installs it.

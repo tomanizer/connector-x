@@ -45,6 +45,7 @@ jobs:
           cargo +stable check --locked --features dst_polars
           cargo +stable build --locked --features all
           cargo +stable doc --locked --no-deps --features all
+          cargo +stable test --locked -p connectorx --no-default-features --features "src_postgres src_dummy dst_arrow fptr" --test test_arrow -- --exact test_arrow arrow_destination_col_major
       - if: matrix.target == 'python'
         run: cargo build --locked --manifest-path connectorx-python/Cargo.toml
       - if: matrix.target == 'audit'
@@ -66,6 +67,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y unixodbc unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
+          python3 scripts/test_odbc_gate.py
+          python3 scripts/test_odbc_worker.py
           python3 scripts/odbc_runtime_smoke.py --summary "$GITHUB_STEP_SUMMARY"
       - name: Individual and combined features
         run: |
@@ -79,17 +82,39 @@ jobs:
           features="src_odbc src_db2 src_sybase dst_arrow fptr"
           cargo check --locked -p connectorx --no-default-features --features "$features" --benches
           cargo clippy --locked -p connectorx --no-default-features --features "$features"
-          cargo test --locked -p connectorx --no-default-features --features "$features" --lib --test test_odbc_route_compare
+          cargo test --locked -p connectorx --no-default-features --features "$features" --lib
+          python3 scripts/odbc_gate.py combined offline
       - name: PostgreSQL via psqlODBC
         run: RAYON_NUM_THREADS=1 python3 scripts/odbc_gate.py odbc live
+
+  platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'macOS'
+        run: brew list unixodbc >/dev/null || brew install unixodbc
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python scripts/odbc_runtime_smoke.py
+      - run: cargo check --locked -p connectorx --lib --no-default-features --features "src_odbc src_db2 src_sybase dst_arrow fptr"
 
   python-consumers:
     runs-on: ubuntu-latest
     timeout-minutes: 70
+    env:
+      RAYON_NUM_THREADS: 1
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -105,8 +130,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
           dpkg-query -W unixodbc-dev odbc-postgresql
-          uv sync --frozen
-          uv run --frozen maturin build --locked --compatibility linux -i .venv/bin/python --out "$RUNNER_TEMP/wheels"
+          if [[ "${{ matrix.python }}" == "3.10" ]]; then
+            uv venv --python 3.10
+            uv pip install maturin==1.16.0 psycopg2-binary==2.9.13 pyarrow==22.0.0 pandas==2.3.3 polars==1.35.2 pytest==9.0.2
+          else
+            uv sync --frozen
+          fi
+          .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out "$RUNNER_TEMP/wheels"
           sha256sum "$RUNNER_TEMP"/wheels/*.whl Cargo.lock ../Cargo.lock
           uv pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
           cd "$RUNNER_TEMP"
@@ -114,8 +144,9 @@ jobs:
       - name: URL and dispatch regressions
         working-directory: connectorx-python
         run: |
-          uv run --frozen maturin develop --uv --locked
-          uv run --frozen pytest -q connectorx/tests/test_connection_url.py
+          source .venv/bin/activate
+          maturin develop --uv --locked
+          python -m pytest -q connectorx/tests/test_connection_url.py
 
   connector-rust:
     name: connector-rust (ubuntu-latest)
