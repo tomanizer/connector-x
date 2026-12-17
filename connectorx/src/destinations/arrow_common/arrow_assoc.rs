@@ -162,10 +162,10 @@ impl ArrowAssoc for Option<Decimal> {
 }
 
 impl ArrowAssoc for &str {
-    type Builder = LargeStringBuilder;
+    type Builder = StringBuilder;
 
     fn builder(nrows: usize) -> Self::Builder {
-        LargeStringBuilder::with_capacity(nrows, nrows * 8)
+        StringBuilder::with_capacity(1024, nrows)
     }
 
     #[throws(ArrowDestinationError)]
@@ -174,15 +174,15 @@ impl ArrowAssoc for &str {
     }
 
     fn field(header: &str) -> Field {
-        Field::new(header, ArrowDataType::LargeUtf8, false)
+        Field::new(header, ArrowDataType::Utf8, false)
     }
 }
 
 impl ArrowAssoc for Option<&str> {
-    type Builder = LargeStringBuilder;
+    type Builder = StringBuilder;
 
     fn builder(nrows: usize) -> Self::Builder {
-        LargeStringBuilder::with_capacity(nrows, nrows * 8)
+        StringBuilder::with_capacity(1024, nrows)
     }
 
     #[throws(ArrowDestinationError)]
@@ -194,7 +194,7 @@ impl ArrowAssoc for Option<&str> {
     }
 
     fn field(header: &str) -> Field {
-        Field::new(header, ArrowDataType::LargeUtf8, true)
+        Field::new(header, ArrowDataType::Utf8, true)
     }
 }
 

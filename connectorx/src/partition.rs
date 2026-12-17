@@ -113,6 +113,9 @@ use tokio_util::compat::TokioAsyncWriteCompatExt;
     feature = "src_trino",
     feature = "src_clickhouse",
     feature = "src_sqlite",
+    feature = "src_odbc",
+    feature = "src_sybase",
+    feature = "src_db2",
 ))]
 use url::Url;
 

@@ -231,7 +231,7 @@ pub fn get_arrow(
         }
         #[cfg(feature = "src_sybase")]
         SourceType::Sybase => {
-            destination = crate::sources::sybase::sybase_get_arrow(
+            return crate::sources::sybase::sybase_get_arrow(
                 &source_conn.conn,
                 origin_query,
                 queries,
@@ -240,7 +240,7 @@ pub fn get_arrow(
         }
         #[cfg(feature = "src_db2")]
         SourceType::Db2 => {
-            destination = crate::sources::db2::db2_get_arrow(
+            return crate::sources::db2::db2_get_arrow(
                 &source_conn.conn,
                 origin_query,
                 queries,
@@ -249,7 +249,7 @@ pub fn get_arrow(
         }
         #[cfg(feature = "src_odbc")]
         SourceType::Odbc => {
-            destination = crate::sources::odbc::odbc_get_arrow(
+            return crate::sources::odbc::odbc_get_arrow(
                 &source_conn.conn,
                 origin_query,
                 queries,

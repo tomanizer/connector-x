@@ -104,6 +104,8 @@ fn every_variant_is_listed() {
     }
     // Exhaustive match: adding a variant breaks this until it is listed above.
     let all = |t: ArrowTypeSystem| match t {
+        // Metadata-bearing variants use the dedicated decimal_tests in each destination.
+        ArrowTypeSystem::Decimal128(_, _, _) => covered(ArrowTypeSystem::Decimal(true)),
         ArrowTypeSystem::Int8(_)
         | ArrowTypeSystem::Int16(_)
         | ArrowTypeSystem::Int32(_)
