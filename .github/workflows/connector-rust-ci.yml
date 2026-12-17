@@ -86,6 +86,25 @@ jobs:
       - name: PostgreSQL via psqlODBC
         run: RAYON_NUM_THREADS=1 python3 scripts/odbc_gate.py odbc live
 
+  platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'macOS'
+        run: brew list unixodbc >/dev/null || brew install unixodbc
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python scripts/odbc_runtime_smoke.py
+      - run: cargo check --locked -p connectorx --lib --no-default-features --features "src_odbc src_db2 src_sybase dst_arrow fptr"
+
   python-consumers:
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -94,7 +113,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.14"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
