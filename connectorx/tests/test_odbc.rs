@@ -869,3 +869,33 @@ fn test_odbc_partition_specific_widths() {
             .unwrap(),
     );
 }
+
+#[test]
+fn test_odbc_unread_stream_does_not_block_another() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("stream isolation needs PostgreSQL");
+        return;
+    }
+    let url = test_db::postgres_odbc_url();
+    let conn = parse_source(&url, None).unwrap();
+    let queries = vec![CXQuery::naked("select generate_series(1, 1000) as x"); 2];
+    let mut unread = new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    unread.prepare();
+    assert_eq!(unread.next_batch().unwrap().unwrap().num_rows(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let conn = parse_source(&url, None).unwrap();
+        let queries = vec![CXQuery::naked("select 1 as x"); 2];
+        let mut reader = new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+        reader.prepare();
+        let count = std::iter::from_fn(|| reader.next_batch())
+            .map(|batch| batch.unwrap().num_rows())
+            .sum::<usize>();
+        tx.send(count).unwrap();
+    });
+    let observed = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(unread);
+    other.join().unwrap();
+    assert_eq!(observed.unwrap(), 2);
+}

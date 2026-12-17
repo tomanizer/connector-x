@@ -211,7 +211,10 @@ For Arrow and Arrow stream reads, `pre_execution_query` statements run on every 
 
 ## Testing And Benchmarking
 
-A local Db2 Community container can be started with Docker:
+Only start the local Db2 Community container after approving its licence.
+Set a disposable password privately in `DB2_PASSWORD` for all three local
+Docker recipes. Use letters, digits or `._~-` so it fits both the URL and
+ODBC syntax. Keep it out of logs and shell history.
 
 ```bash
 just start-db2-docker

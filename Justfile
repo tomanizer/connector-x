@@ -278,7 +278,8 @@ start-db2-docker:
     container="${DB2_CONTAINER:-connectorx-db2}"
     port="${DB2_PORT:-50000}"
     db="${DB2_DB:-testdb}"
-    password="${DB2_PASSWORD:-connectorx1}"
+    export DB2INST1_PASSWORD="${DB2_PASSWORD:?Set DB2_PASSWORD privately}"
+    [[ "$DB2INST1_PASSWORD" =~ ^[a-zA-Z0-9._~-]+$ ]] || { echo "Use a URL-safe fixture password" >&2; exit 1; }
     data_volume="${DB2_DATA_VOLUME:-connectorx-db2-data}"
     image="${DB2_IMAGE:-icr.io/db2_community/db2:latest}"
     platform="${DB2_DOCKER_PLATFORM:-linux/amd64}"
@@ -298,13 +299,12 @@ start-db2-docker:
             --privileged=true \
             -p "$port:50000" \
             -e LICENSE=accept \
-            -e DB2INST1_PASSWORD="$password" \
+            -e DB2INST1_PASSWORD \
             -e DBNAME="$db" \
             -v "$data_mount" \
             "$image"
     fi
-    echo "DB2_URL=db2://db2inst1:$password@127.0.0.1:$port/$db?driver=IBM%20DB2%20ODBC%20DRIVER"
-    echo "DB2_ODBC_CONN=Driver={IBM DB2 ODBC DRIVER};Hostname=127.0.0.1;Port=$port;Protocol=TCPIP;Database=$db;UID=db2inst1;PWD=$password;"
+    echo "Db2 container started. Configure the client privately."
 
 logs-db2-docker:
     docker logs -f ${DB2_CONTAINER:-connectorx-db2}
@@ -323,8 +323,9 @@ check-db2-linux-odbc:
     host="${DB2_HOST:-host.docker.internal}"
     port="${DB2_PORT:-50000}"
     db="${DB2_DB:-testdb}"
-    password="${DB2_PASSWORD:-connectorx1}"
-    docker run --rm --platform linux/amd64 -e DEBIAN_FRONTEND=noninteractive debian:bookworm-slim bash -lc "
+    export DB2INST1_PASSWORD="${DB2_PASSWORD:?Set DB2_PASSWORD privately}"
+    [[ "$DB2INST1_PASSWORD" =~ ^[a-zA-Z0-9._~-]+$ ]] || { echo "Use a URL-safe fixture password" >&2; exit 1; }
+    docker run --rm --platform linux/amd64 -e DB2INST1_PASSWORD -e DEBIAN_FRONTEND=noninteractive debian:bookworm-slim bash -lc "
         set -euo pipefail
         apt-get update >/dev/null
         apt-get install -y --no-install-recommends ca-certificates curl tar gzip unixodbc libxml2 libstdc++6 libaio1 >/dev/null
@@ -332,7 +333,7 @@ check-db2-linux-odbc:
         curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz -o /tmp/linuxx64_odbc_cli.tar.gz
         tar -xzf /tmp/linuxx64_odbc_cli.tar.gz -C /opt/ibm/db2
         export LD_LIBRARY_PATH=/opt/ibm/db2/clidriver/lib:\${LD_LIBRARY_PATH:-}
-        printf 'select count(*) from cx_db2_test;\n' | isql -v -k \"Driver=/opt/ibm/db2/clidriver/lib/libdb2.so;Hostname=$host;Port=$port;Protocol=TCPIP;Database=$db;UID=db2inst1;PWD=$password;\"
+        printf 'select count(*) from cx_db2_test;\n' | isql -v -k \"Driver=/opt/ibm/db2/clidriver/lib/libdb2.so;Hostname=$host;Port=$port;Protocol=TCPIP;Database=$db;UID=db2inst1;PWD=\$DB2INST1_PASSWORD;\"
     "
 
 test-db2-docker:
@@ -340,12 +341,13 @@ test-db2-docker:
     set -euo pipefail
     container="${DB2_CONTAINER:-connectorx-db2}"
     db="${DB2_DB:-testdb}"
-    password="${DB2_PASSWORD:-connectorx1}"
+    export DB2INST1_PASSWORD="${DB2_PASSWORD:?Set DB2_PASSWORD privately}"
+    [[ "$DB2INST1_PASSWORD" =~ ^[a-zA-Z0-9._~-]+$ ]] || { echo "Use a URL-safe fixture password" >&2; exit 1; }
     src_dir="${DB2_TEST_SRC_DIR:-/tmp/connectorx-src}"
     git ls-files -z --cached --others --exclude-standard \
         | COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --format=ustar --no-recursion --null -T - -cf - \
         | docker exec -i "$container" bash -lc "rm -rf '$src_dir' && mkdir -p '$src_dir' && tar -xf - -C '$src_dir'"
-    docker exec "$container" bash -lc "
+    docker exec -e DB2INST1_PASSWORD "$container" bash -lc "
         set -euo pipefail
         dnf install -y gcc gcc-c++ make pkgconf-pkg-config unixODBC unixODBC-devel openssl-devel ca-certificates perl >/tmp/connectorx-dnf.log 2>&1
         if [ ! -x /root/.cargo/bin/cargo ]; then
@@ -360,7 +362,7 @@ test-db2-docker:
         export LD_LIBRARY_PATH=/opt/ibm/db2/V12.1/lib64:\${LD_LIBRARY_PATH:-}
         export CARGO_TARGET_DIR=/tmp/connectorx-db2-target
         cd '$src_dir'
-        DB2_ODBC_CONN=\"Driver=/opt/ibm/db2/V12.1/lib64/libdb2o.so;Hostname=127.0.0.1;Port=50000;Protocol=TCPIP;Database=$db;UID=db2inst1;PWD=$password;\" \
-        DB2_URL=\"db2://db2inst1:$password@127.0.0.1:50000/$db?driver=%2Fopt%2Fibm%2Fdb2%2FV12.1%2Flib64%2Flibdb2o.so\" \
+        DB2_ODBC_CONN=\"Driver=/opt/ibm/db2/V12.1/lib64/libdb2o.so;Hostname=127.0.0.1;Port=50000;Protocol=TCPIP;Database=$db;UID=db2inst1;PWD=\$DB2INST1_PASSWORD;\" \
+        DB2_URL=\"db2://db2inst1:\$DB2INST1_PASSWORD@127.0.0.1:50000/$db?driver=%2Fopt%2Fibm%2Fdb2%2FV12.1%2Flib64%2Flibdb2o.so\" \
         cargo test -p connectorx --features 'src_db2 dst_arrow' --test test_db2 -- --nocapture
     "

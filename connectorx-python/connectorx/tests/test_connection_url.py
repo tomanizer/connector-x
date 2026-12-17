@@ -218,3 +218,8 @@ def test_connection_url_preserves_large_nullable_integers(monkeypatch, dtype):
     frame = cx.read_sql("odbc:///?dsn=fixture", "select id from fixture")
     assert int(frame["id"].iloc[0]) == value
     assert pd.isna(frame["id"].iloc[1])
+
+
+@pytest.mark.parametrize("raw", ["DSN=redshift_fixture;", "Driver={redshift};", "  DSN=redshift:fixture;"])
+def test_connection_url_raw_odbc_alias_is_opaque(raw):
+    assert rewrite_conn(raw) == (raw, "binary")

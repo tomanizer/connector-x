@@ -98,6 +98,8 @@ def _is_odbc_family_conn(conn: str | ConnectionUrl) -> bool:
 def rewrite_conn(
     conn: str | ConnectionUrl, protocol: Protocol | None = None
 ) -> tuple[str, Protocol]:
+    if isinstance(conn, str) and conn.lstrip().lower().startswith(_RAW_ODBC_PREFIXES):
+        return conn, protocol or "binary"
     if not protocol:
         # note: redshift/clickhouse are not compatible with the 'binary' protocol, and use other database
         # drivers to connect. set a compatible protocol and masquerade as the appropriate backend.
