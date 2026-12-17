@@ -52,11 +52,7 @@ jobs:
           cargo install cargo-audit --locked
           cargo tree --locked --features all --duplicates
           cargo tree --locked --manifest-path connectorx-python/Cargo.toml --duplicates
-          failed=0
-          for lock in Cargo.lock connectorx-python/Cargo.lock; do
-            cargo audit --file "$lock" || failed=1
-          done
-          exit "$failed"
+          python3 scripts/audit_locks.py
 
   connector-rust:
     name: connector-rust (ubuntu-latest)
