@@ -440,6 +440,22 @@ fn escape_odbc_braced_value(value: &str) -> String {
     value.replace('}', "}}")
 }
 
+/// The IBM CLI driver treats braces around plain values (`Hostname={host}`) as
+/// part of the value, so only brace values that need it, like `db2_conn_string`.
+#[cfg(feature = "src_db2")]
+fn db2_conn_value(value: &str) -> String {
+    if value.is_empty()
+        || value.trim() != value
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b';' | b'{' | b'}' | b'=') || byte.is_ascii_whitespace())
+    {
+        format!("{{{}}}", escape_odbc_braced_value(value))
+    } else {
+        value.to_string()
+    }
+}
+
 #[cfg(feature = "src_sybase")]
 fn sybase_conn_with_utf8_charset(conn: &str) -> String {
     let lower = conn.to_ascii_lowercase();
@@ -484,7 +500,7 @@ fn wait_for_odbc_query(conn: &str, query: &str, timeout: Duration, label: &str) 
             .and_then(|conn| conn.execute(query, (), Some(5)).map(|_| ()))
         {
             Ok(()) => return,
-            Err(err) => err.to_string(),
+            Err(_) => "connection or probe failed",
         };
 
         if Instant::now() >= deadline {
@@ -638,7 +654,10 @@ pub fn db2_odbc_url() -> String {
         };
 
         let db2_init = format!(
-            "db2 connect to {} user db2inst1 using {} && db2 -tvf /tmp/odbc_db2.sql",
+            // Keep a command after `db2 -tvf` so bash does not exec it: the CLP
+            // keys its connection on the parent process. Exit codes 1-3 are
+            // warnings/no-rows; 4 and above are errors.
+            "db2 connect to {} user db2inst1 using {} || exit 8; db2 -tvf /tmp/odbc_db2.sql; rc=$?; db2 terminate >/dev/null; [ $rc -lt 4 ]",
             shell_single_quote(&database),
             shell_single_quote(&password)
         );
@@ -650,19 +669,13 @@ pub fn db2_odbc_url() -> String {
             )
             .expect("exec Db2 init script");
         let code = exec.exit_code().expect("read Db2 init exit code").unwrap_or(-1);
-        if code != 0 {
-            let stdout =
-                String::from_utf8(exec.stdout_to_vec().unwrap_or_default()).unwrap_or_default();
-            let stderr =
-                String::from_utf8(exec.stderr_to_vec().unwrap_or_default()).unwrap_or_default();
-            panic!("Db2 init failed: {}\n{}", stdout, stderr);
-        }
+        assert_eq!(code, 0, "Db2 fixture initialization failed");
 
         let odbc_conn = format!(
-            "Driver={{{escaped_driver}}};Hostname={{{}}};Port={port};Protocol=TCPIP;Database={{{}}};UID=db2inst1;PWD={{{}}};",
-            escape_odbc_braced_value(host_for_url),
-            escape_odbc_braced_value(&database),
-            escape_odbc_braced_value(&password)
+            "Driver={{{escaped_driver}}};Hostname={};Port={port};Protocol=TCPIP;Database={};UID=db2inst1;PWD={};",
+            db2_conn_value(host_for_url),
+            db2_conn_value(&database),
+            db2_conn_value(&password)
         );
         wait_for_odbc_query(
             &odbc_conn,
@@ -756,7 +769,7 @@ pub fn sybase_odbc_url() -> String {
         wait_for_odbc_ready(&odbc_conn, Duration::from_secs(300), "Sybase ODBC");
 
         let init_cmd = format!(
-            "isql -Usa -P{} -SMYSYBASE -Dtempdb -i /tmp/odbc_sybase.sql",
+            "if [ -f /opt/sybase/SYBASE.sh ]; then . /opt/sybase/SYBASE.sh; fi; isql -Usa -P{} -SMYSYBASE -Dtempdb -Jutf8 -i /tmp/odbc_sybase.sql",
             shell_single_quote(&password)
         );
         let mut exec = container
@@ -769,13 +782,7 @@ pub fn sybase_odbc_url() -> String {
             .exit_code()
             .expect("read Sybase init exit code")
             .unwrap_or(-1);
-        if code != 0 {
-            let stdout =
-                String::from_utf8(exec.stdout_to_vec().unwrap_or_default()).unwrap_or_default();
-            let stderr =
-                String::from_utf8(exec.stderr_to_vec().unwrap_or_default()).unwrap_or_default();
-            panic!("Sybase init failed: {}\n{}", stdout, stderr);
-        }
+        assert_eq!(code, 0, "Sybase fixture initialization failed");
 
         env::set_var("SYBASE_ODBC_CONN", odbc_conn);
         env::set_var(
@@ -797,4 +804,19 @@ pub fn sybase_odbc_url() -> String {
 pub fn sybase_odbc_conn() -> String {
     sybase_odbc_url();
     env::var("SYBASE_ODBC_CONN").expect("SYBASE_ODBC_CONN must be set")
+}
+
+/// Optional local runs can skip. An explicitly requested fixture must execute.
+pub fn skip(reason: &str) {
+    eprintln!("CONNECTORX_SKIP: {reason}");
+    let requested = [
+        "CONNECTORX_FAIL_ON_SKIP",
+        "CONNECTORX_ODBC_TESTCONTAINER",
+        "CONNECTORX_DB2_TESTCONTAINER",
+        "CONNECTORX_SYBASE_TESTCONTAINER",
+    ];
+    assert!(
+        !requested.iter().any(|name| env::var_os(name).is_some()),
+        "requested fixture did not run"
+    );
 }

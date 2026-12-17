@@ -1,0 +1,48 @@
+"""Run one isolated Rust suite. Keep unsanitized driver output off CI logs."""
+import os
+import re
+import subprocess
+import sys
+
+SUMMARY = re.compile(
+    r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+    r"(\d+) measured; (\d+) filtered out"
+)
+
+
+def run(target, features, minimum, live):
+    command = ["cargo", "test", "--locked", "-p", "connectorx", "--no-default-features",
+               "--features", features, "--test", target, "--", "--nocapture", "--test-threads=1"]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace")
+    matches = SUMMARY.findall(result.stdout)
+    counts = tuple(map(int, matches[0])) if len(matches) == 1 else (0,) * 5
+    passed, failed, ignored, measured, filtered = counts
+    skipped = result.stdout.count("CONNECTORX_SKIP:")
+    line = (f"- {target} ({features}) expected >= {minimum}, passed {max(0, passed - skipped)}, "
+            f"failed {failed}, ignored {ignored}, skipped {skipped}, filtered {filtered}")
+    print(line)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
+            print(line, file=out)
+    if result.returncode or failed or ignored or measured or filtered or passed < minimum or (live and skipped):
+        for name in re.findall(r"^test ([\w:]+) \.\.\. .*FAILED$", result.stdout, re.M):
+            print("Failed test", name)
+        raise SystemExit("ODBC coverage incomplete")
+
+
+if __name__ == "__main__":
+    backend, mode = sys.argv[1:]
+    minimum = {"odbc": 21, "db2": 20, "sybase": 27}[backend]
+    live = mode == "live"
+    if mode not in ("live", "offline"):
+        raise SystemExit("expected live or offline")
+    features = f"src_{backend} dst_arrow fptr"
+    if live:
+        os.environ[f"CONNECTORX_{backend.upper()}_TESTCONTAINER"] = "1"
+        os.environ["CONNECTORX_FAIL_ON_SKIP"] = "1"
+        if backend != "odbc":
+            features += " src_odbc"
+    run("test_" + backend, features, minimum, live)
+    if live and backend != "odbc":
+        run("test_odbc_route_compare", features, 2, True)
