@@ -382,7 +382,8 @@ fn test_odbc_testcontainer_edge_types() {
         .as_any()
         .downcast_ref::<Time64MicrosecondArray>()
         .unwrap();
-    assert_eq!(event_time.value(0), (13 * 3600 + 14 * 60 + 15) * 1_000_000);
+    assert_eq!(event_time.value(0), 47_655_123_456);
+    assert_eq!(event_time.value(1), 1_000_001);
 
     let payload = batch
         .column(3)
@@ -512,9 +513,9 @@ fn test_odbc_testcontainer_streaming_uses_metadata_for_long_text_buffer() {
     let long_text = batch
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
-    assert_eq!(long_text.value(0).len(), 64);
+    assert_eq!(long_text.value(0), "x".repeat(64));
 }
 
 #[test]

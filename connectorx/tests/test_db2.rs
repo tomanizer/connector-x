@@ -112,7 +112,7 @@ fn test_db2_arrow_basic_types() {
         Dispatcher::<_, _, Db2ArrowTransport>::new(source, &mut destination, &queries, None);
     dispatcher.run().unwrap();
 
-    verify_arrow_results(destination.arrow().unwrap());
+    verify_arrow_results::<i32>(destination.arrow().unwrap());
 }
 
 #[test]
@@ -363,14 +363,14 @@ fn test_db2_arrow_date_decimal_and_text_variants() {
     let char_v = rb
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(char_v.value(0).trim_end(), "xy");
 
     let text_v = rb
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(text_v.value(0), "long text value");
 }
@@ -417,19 +417,19 @@ fn test_db2_testcontainer_vendor_type_fallback_opt_in() {
     let decfloat_v = rb
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(decfloat_v.value(0).contains("123.5"));
     let xml_v = rb
         .column(1)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(xml_v.value(0).contains("<root>alpha</root>"));
     let graphic_v = rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(graphic_v.value(0).trim_end(), "wide");
 }
@@ -621,7 +621,7 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     for index in 0..2 {
         assert_eq!(
             rb.schema().field(index).data_type(),
-            &arrow::datatypes::DataType::LargeUtf8
+            &arrow::datatypes::DataType::Utf8
         );
         assert_eq!(rb.column(index).null_count(), 1);
     }
@@ -629,7 +629,7 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     let decfloat16 = rb
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(decfloat16.value(0).contains("123.5"));
     assert!(decfloat16.is_null(1));
@@ -637,7 +637,7 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     let decfloat34 = rb
         .column(1)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(decfloat34.value(0).contains("9876543210.123456"));
     assert!(decfloat34.is_null(1));
@@ -661,7 +661,7 @@ fn test_db2_get_arrow_route() {
         result[0].schema().field(2).data_type(),
         &arrow::datatypes::DataType::LargeUtf8
     );
-    verify_arrow_results(result);
+    verify_arrow_results::<i64>(result);
 }
 
 #[test]
@@ -920,7 +920,7 @@ fn assert_partition_trade_ids(batches: &[RecordBatch]) {
     assert_eq!(ids, vec![1, 2, 3, 4]);
 }
 
-fn verify_arrow_results(mut result: Vec<RecordBatch>) {
+fn verify_arrow_results<O: arrow::array::OffsetSizeTrait>(mut result: Vec<RecordBatch>) {
     assert_eq!(result.len(), 1);
     let rb = result.pop().unwrap();
     assert_eq!(rb.num_rows(), 2);
@@ -943,9 +943,11 @@ fn verify_arrow_results(mut result: Vec<RecordBatch>) {
     assert!(rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap()
-        .eq(&LargeStringArray::from(vec!["alpha", "beta"])));
+        .eq(&arrow::array::GenericStringArray::<O>::from(vec![
+            "alpha", "beta"
+        ])));
 }
 
 /// Test that `get_arrow` (which routes through `db2_get_arrow`) preserves the exact

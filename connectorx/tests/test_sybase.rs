@@ -6,7 +6,7 @@ use arrow::{
     array::Array,
     array::{
         BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
-        LargeBinaryArray, LargeStringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+        LargeBinaryArray, Time64MicrosecondArray, TimestampMicrosecondArray,
     },
     record_batch::RecordBatch,
 };
@@ -478,7 +478,7 @@ fn test_sybase_arrow_basic_types() {
         Dispatcher::<_, _, SybaseArrowTransport>::new(source, &mut destination, &queries, None);
     dispatcher.run().unwrap();
 
-    verify_arrow_results(destination.arrow().unwrap());
+    verify_arrow_results::<i32>(destination.arrow().unwrap());
 }
 
 #[test]
@@ -742,14 +742,14 @@ fn test_sybase_arrow_date_money_and_text_variants() {
     let char_v = rb
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(char_v.value(0).trim_end(), "xy");
 
     let text_v = rb
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(text_v.value(0), "long text value");
 }
@@ -1104,7 +1104,7 @@ fn test_sybase_testcontainer_unicode_text_transport() {
     let mut result = destination.arrow().unwrap();
     assert_eq!(result.len(), 1);
     let rb = result.pop().unwrap();
-    assert_sybase_unicode_edge_batch(&rb);
+    assert_sybase_unicode_edge_batch::<i32>(&rb);
 }
 
 #[test]
@@ -1126,7 +1126,7 @@ fn test_sybase_testcontainer_unicode_text_fast_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
-    assert_sybase_unicode_edge_batch(&rb);
+    assert_sybase_unicode_edge_batch::<i64>(&rb);
 }
 
 #[cfg(feature = "src_odbc")]
@@ -1149,7 +1149,7 @@ fn test_sybase_testcontainer_unicode_text_generic_odbc_fast_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
-    assert_sybase_unicode_edge_batch(&rb);
+    assert_sybase_unicode_edge_batch::<i64>(&rb);
 }
 
 #[test]
@@ -1170,7 +1170,7 @@ fn test_sybase_get_arrow_route() {
         result[0].schema().field(2).data_type(),
         &arrow::datatypes::DataType::LargeUtf8
     );
-    verify_arrow_results(result);
+    verify_arrow_results::<i64>(result);
 }
 
 #[test]
@@ -1483,20 +1483,24 @@ fn assert_sybase_binary_edge_batch(rb: &RecordBatch) {
     assert_eq!(row_version.value(1).len(), 8);
 }
 
-fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
+fn assert_sybase_unicode_edge_batch<O: arrow::array::OffsetSizeTrait>(rb: &RecordBatch) {
     assert_eq!(rb.num_rows(), 2);
     assert_eq!(rb.num_columns(), 6);
     for index in 0..rb.num_columns() {
         assert_eq!(
             rb.schema().field(index).data_type(),
-            &arrow::datatypes::DataType::LargeUtf8
+            &if O::IS_LARGE {
+                arrow::datatypes::DataType::LargeUtf8
+            } else {
+                arrow::datatypes::DataType::Utf8
+            }
         );
     }
 
     let varchar_text = rb
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(varchar_text.value(0), "plain varchar");
     assert!(varchar_text.is_null(1));
@@ -1504,7 +1508,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let text_v = rb
         .column(1)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(text_v.value(0).len(), 1200);
     assert!(text_v.value(0).chars().all(|ch| ch == 't'));
@@ -1513,7 +1517,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let unichar_v = rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(unichar_v.value(0).trim_end(), "Grusse");
     assert!(unichar_v.is_null(1));
@@ -1521,7 +1525,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let univarchar_v = rb
         .column(3)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(univarchar_v.value(0), "Grüße Tokyo");
     assert!(univarchar_v.is_null(1));
@@ -1529,7 +1533,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let long_univarchar_v = rb
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(long_univarchar_v.value(0).len(), 1200);
     assert!(long_univarchar_v.value(0).chars().all(|ch| ch == 'u'));
@@ -1538,7 +1542,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let unitext_as_univarchar = rb
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(unitext_as_univarchar.value(0), "Unitext Grüße Tokyo");
     assert!(unitext_as_univarchar.is_null(1));
@@ -1571,7 +1575,7 @@ fn assert_partition_trade_ids(batches: &[RecordBatch]) {
     assert_eq!(ids, vec![1, 2, 3, 4]);
 }
 
-fn verify_arrow_results(mut result: Vec<RecordBatch>) {
+fn verify_arrow_results<O: arrow::array::OffsetSizeTrait>(mut result: Vec<RecordBatch>) {
     assert_eq!(result.len(), 1);
     let rb = result.pop().unwrap();
     assert_eq!(rb.num_rows(), 2);
@@ -1594,9 +1598,11 @@ fn verify_arrow_results(mut result: Vec<RecordBatch>) {
     assert!(rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap()
-        .eq(&LargeStringArray::from(vec!["alpha", "beta"])));
+        .eq(&arrow::array::GenericStringArray::<O>::from(vec![
+            "alpha", "beta"
+        ])));
 }
 
 /// Test that `get_arrow` (which routes through `sybase_get_arrow`) preserves the exact
