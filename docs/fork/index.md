@@ -17,6 +17,9 @@ maintenance cost. The decision comes after M2.
 
 ## Scope and evidence as of 17 December 2026
 
+The [M1 staging record](m1.md) separates the proposed fixes from the M0
+baseline below. Vendor approval and fresh live evidence are still required.
+
 | Route | Runtime and evidence | Limits |
 | --- | --- | --- |
 | [Generic ODBC](../databases/odbc.md) | `odbc://`, Linux unixODBC and psqlODBC against PostgreSQL are the automatic live target. | Other registered drivers need independent qualification. Generic SQL wrapping can alter vendor syntax. |
@@ -44,8 +47,8 @@ Use controlled fixtures before relying on a query. See
    reads can switch the whole query to owned cells via SQLGetData.
 3. Table reads accumulate batches. Streams use parallel producers, a per-read
    connection limiter, a bounded synchronous channel and a cancellation flag.
-   The queue holds up to twice the active connection count, capped at 64
-   batches. Driver widths and in-flight buffers can still dominate memory.
+   The queue holds up to twice the active connection count, capped at four
+   batches in M1 staging. Driver widths and in-flight buffers can still dominate memory.
 4. The Python extension exports Arrow data. `arrow_stream` gives a PyArrow
    RecordBatchReader. `arrow` returns a table. Polars and pandas consume
    materialized Arrow on these routes, including default pandas reads.

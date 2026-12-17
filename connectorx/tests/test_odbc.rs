@@ -707,6 +707,7 @@ fn missing_driver_fails_before_first_batch() {
         None,
     )
     .unwrap();
+    assert!(new_record_batch_iter(&conn, None, &[], 1, None).is_err());
     let queries = [CXQuery::naked("SELECT 1".to_owned())];
     assert!(get_arrow(&conn, None, &queries, None).is_err());
     assert!(new_record_batch_iter(&conn, None, &queries, 1, None).is_err());
@@ -744,4 +745,38 @@ fn test_odbc_wide_decimal_table_and_stream() {
     stream.prepare();
     assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
     assert!(stream.next_batch().is_none());
+}
+
+#[test]
+fn test_odbc_live_stream_error_and_timeout_recovery() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("stream recovery needs the PostgreSQL fixture");
+        return;
+    }
+    let url = format!(
+        "{}&query_timeout_secs=1&max_connections=1",
+        test_db::postgres_odbc_url()
+    );
+    let conn = parse_source(&url, None).unwrap();
+    let good = CXQuery::naked("select 1 as id");
+    let broken = CXQuery::naked("select id from missing_fixture");
+    let mut reader = new_record_batch_iter(&conn, None, &[good.clone(), broken], 1, None).unwrap();
+    reader.prepare();
+    loop {
+        match reader.next_batch() {
+            Some(Ok(_)) => continue,
+            Some(Err(error)) => {
+                assert!(error.to_string().contains("worker failed"));
+                break;
+            }
+            None => panic!("producer failure appeared as EOF"),
+        }
+    }
+    assert!(reader.next_batch().is_none());
+    let start = std::time::Instant::now();
+    let slow = [CXQuery::naked("select 1 as id from pg_sleep(8)")];
+    assert!(new_record_batch_iter(&conn, None, &slow, 1, None).is_err());
+    assert!((0.7..5.0).contains(&start.elapsed().as_secs_f64()));
+    let mut reader = new_record_batch_iter(&conn, None, &[good], 1, None).unwrap();
+    assert_eq!(reader.next_batch().unwrap().unwrap().num_rows(), 1);
 }

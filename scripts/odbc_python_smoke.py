@@ -33,10 +33,11 @@ def check(port, password, cursor):
         database_options={"max_connections": "1", "query_timeout_secs": "1"},
     )
     query = "SELECT amount, payload, label, missing FROM fixture"
-    seed = ("CREATE TEMP TABLE fixture AS SELECT "
-            "-1234567890123456789012345678.1234567890::numeric(38,10) AS amount, "
-            "decode('00abff00','hex') AS payload, '東京'::varchar(10) AS label, "
-            "NULL::integer AS missing")
+    seed = [
+        "CREATE TEMP TABLE fixture (amount numeric(38,10), payload bytea, label varchar(10), missing integer)",
+        "INSERT INTO fixture VALUES (-1234567890123456789012345678.1234567890, "
+        "decode('00abff00','hex'), '東京', NULL)",
+    ]
     expected = [Decimal("-1234567890123456789012345678.1234567890"), bytes.fromhex("00abff00"), "東京", None]
     for kind in ("arrow", "arrow_stream", "pandas", "polars"):
         print("checking", kind, flush=True)
@@ -55,6 +56,14 @@ def check(port, password, cursor):
             assert data.num_rows == 1
             row = list(data.to_pylist()[0].values())
         assert row == expected
+        empty = cx.read_sql(url, query + " WHERE FALSE", pre_execution_query=seed, **options)
+        if kind == "arrow_stream":
+            assert empty.schema == data.schema
+        else:
+            assert empty.shape == (0, 4)
+            assert list(empty.column_names if kind == "arrow" else empty.columns) == [
+                "amount", "payload", "label", "missing"
+            ]
     reader = cx.read_sql(url, "SELECT generate_series(1, 100000) AS id",
                          return_type="arrow_stream", batch_size=16)
     assert reader.read_next_batch().num_rows == 16
@@ -120,4 +129,8 @@ if __name__ == "__main__":
         trace = exc.__traceback__
         while trace.tb_next:
             trace = trace.tb_next
-        raise SystemExit(f"Python smoke failed at line {trace.tb_lineno} ({type(exc).__name__})") from None
+        categories = ("decimal", "precision", "truncat", "driver", "authentication",
+                      "timeout", "time out", "pre_execution", "encoding", "unsupported",
+                      "unexpected", "invalid", "syntax", "overflow", "parse", "connection")
+        reasons = [word for word in categories if word in str(exc).lower()]
+        raise SystemExit(f"Python smoke failed at line {trace.tb_lineno} ({type(exc).__name__}) {reasons}") from None

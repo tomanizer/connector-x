@@ -376,6 +376,24 @@ impl ArrowDestination {
         guard.push(batch);
     }
 
+    // The Python table export gets its schema from the first batch.
+    #[cfg(any(
+        feature = "src_odbc",
+        feature = "src_sybase",
+        feature = "src_db2",
+        test
+    ))]
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn finish_odbc_batches(&self) {
+        let mut batches = self
+            .data
+            .lock()
+            .map_err(|_| anyhow!("ODBC destination lock poisoned"))?;
+        if batches.is_empty() {
+            batches.push(self.empty_batch());
+        }
+    }
+
     /// Used by ODBC-backed fast paths (ODBC, DB2, Sybase) to inject a pre-built Arrow
     /// schema that carries the exact decimal precision/scale from the source driver,
     /// bypassing the default [`ArrowAssoc`] schema construction.
@@ -398,6 +416,26 @@ mod decimal_tests {
     use arrow::array::{Array, Decimal128Array};
     use arrow::datatypes::DataType as ArrowDataType;
     use rust_decimal::Decimal;
+
+    #[test]
+    fn empty_odbc_result_has_one_typed_batch() {
+        let mut destination = ArrowDestination::new();
+        destination
+            .allocate(
+                0,
+                &["amount"],
+                &[ArrowTypeSystem::Decimal128(true, 31, 6)],
+                DataOrder::RowMajor,
+            )
+            .unwrap();
+        let schema = destination.arrow_schema();
+        destination.finish_odbc_batches().unwrap();
+        destination.finish_odbc_batches().unwrap();
+        let batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), schema);
+        assert_eq!(batches[0].num_rows(), 0);
+    }
 
     #[test]
     fn decimal128_uses_schema_precision_and_scale() {

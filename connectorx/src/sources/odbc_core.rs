@@ -2101,6 +2101,9 @@ where
         month: value.month,
         day: value.day,
     })?;
+    if value.fraction % 1000 != 0 {
+        return Err(anyhow!("ODBC timestamp exceeds microsecond precision").into());
+    }
     date.and_hms_nano_opt(
         value.hour.into(),
         value.minute.into(),
@@ -2257,11 +2260,21 @@ where
     )?)
 }
 
+fn check_microseconds<E: OdbcCoreError>(s: &str) -> Result<(), E> {
+    if let Some((_, fraction)) = s.split_once('.') {
+        if fraction.as_bytes().iter().skip(6).any(|&c| c != b'0') {
+            return Err(anyhow!("ODBC time exceeds microsecond precision").into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_time<E>(bytes: &[u8]) -> Result<NaiveTime, E>
 where
     E: OdbcCoreError,
 {
     let s = bytes_to_str::<E>(trim_ascii(bytes), "NaiveTime")?;
+    check_microseconds::<E>(s)?;
     NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
         .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M:%S"))
         .map_err(E::from)
@@ -2272,6 +2285,7 @@ where
     E: OdbcCoreError,
 {
     let s = bytes_to_str::<E>(trim_ascii(bytes), "NaiveDateTime")?;
+    check_microseconds::<E>(s)?;
     NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
         .map_err(E::from)
@@ -3031,6 +3045,8 @@ mod tests {
 
     #[test]
     fn parses_numeric_and_temporal_values() {
+        assert!(parse_time::<TestError>(b"12:34:56.1234561").is_err());
+        assert!(parse_timestamp::<TestError>(b"2026-05-07 12:34:56.1234561").is_err());
         assert_eq!(parse_u8::<TestError>(b"255").unwrap(), 255);
         assert_eq!(parse_i16::<TestError>(b"-12").unwrap(), -12);
         assert_eq!(parse_i32::<TestError>(b"1234").unwrap(), 1234);
@@ -5068,6 +5084,9 @@ where
         }
     })?;
 
+    destination
+        .finish_odbc_batches()
+        .map_err(anyhow::Error::from)?;
     Ok(destination)
 }
 
@@ -5145,6 +5164,9 @@ where
         )?;
     }
 
+    destination
+        .finish_odbc_batches()
+        .map_err(anyhow::Error::from)?;
     Ok(destination)
 }
 
@@ -5947,7 +5969,10 @@ where
     let metadata = fetch_metadata_with_data_types::<TS, E, _>(
         TS::source_name(),
         conn,
-        queries[0].as_ref(),
+        queries
+            .first()
+            .ok_or_else(|| anyhow!("ODBC stream requires at least one query"))?
+            .as_ref(),
         max_str_len,
         &connection_limiter,
         execution_options,

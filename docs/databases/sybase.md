@@ -1,6 +1,6 @@
 # Sybase
 
-> **Experimental fork.** Avoid piecewise reads mixing LOBs and binary values. FreeTDS hex text can reach the output as bytes. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
+> **Experimental fork.** Avoid piecewise reads mixing LOBs and binary values. The staged hex decoder needs seeded FreeTDS verification. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
 
 ## Protocol
 
@@ -172,13 +172,13 @@ The defaults are tuned for throughput over small memory use:
 
 * `SYBASE_BATCH_SIZE`: rows per ODBC block fetch. Defaults to `1024`. Recommended range is `1024` to `16384`; hard maximum is `65536`.
 * `SYBASE_MAX_STR_LEN`: fallback width for ODBC text buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
-* `SYBASE_MAX_CONNECTIONS`: maximum active Sybase ODBC connections per source instance. Defaults to the number of partition queries, with a minimum of `1`.
+* `SYBASE_MAX_CONNECTIONS`: maximum active Sybase ODBC connections per source instance. Defaults to the partition count with a minimum of `1`. All settings are capped at eight.
 * `SYBASE_LOGIN_TIMEOUT_SECS`: ODBC login timeout in seconds. Unset by default.
 * `SYBASE_QUERY_TIMEOUT_SECS`: ODBC statement timeout in seconds. Unset by default.
 * `SYBASE_LOB_STRATEGY`: `bounded` by default. Set to `piecewise` to use `SQLGetData` for detected `text`, `unitext`-cast, `image`, or other long/unknown-size text/binary columns on Arrow table/stream reads.
 * `SYBASE_TYPE_FALLBACK_TO_VARCHAR`: when `true`, map unknown or vendor-specific ODBC types to `String` instead of returning an error. Defaults to `false`.
 
-`SYBASE_BATCH_SIZE * SYBASE_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. Driver-reported widths can exceed this budget (see [#127](https://github.com/tomanizer/connector-x/issues/127)). Increase `SYBASE_BATCH_SIZE` for wide network latency or large scans. Set `max_connections=N` on the Sybase URL, or `SYBASE_MAX_CONNECTIONS`, when partition count is higher than the number of server connections you want ConnectorX to hold concurrently. Set `login_timeout_secs=N`, `query_timeout_secs=N`, or `lob_strategy=piecewise` on the Sybase URL for source-specific behavior, or use the matching environment variables as defaults. Increase `SYBASE_MAX_STR_LEN` only when selected character, decimal, date/time, or binary columns can exceed the default bound; lower `SYBASE_BATCH_SIZE` when raising `SYBASE_MAX_STR_LEN` for large LOB cells. The piecewise path still has a 64 MiB per-cell hard limit and is slower for affected queries because it switches that query from columnar block fetches to row-wise `SQLGetData`.
+`SYBASE_BATCH_SIZE * SYBASE_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. The [staging allocator](../fork/m1.md) also checks resolved driver widths, indicators and terminators against a 64 MiB aggregate rowset limit. It lowers the row count or rejects an oversized row. Piecewise reads have a 64 MiB payload budget including cell allowances. Increase `SYBASE_BATCH_SIZE` for wide network latency or large scans. Set `max_connections=N` on the Sybase URL, or `SYBASE_MAX_CONNECTIONS`, when partition count is higher than the number of server connections you want ConnectorX to hold concurrently. Set `login_timeout_secs=N`, `query_timeout_secs=N`, or `lob_strategy=piecewise` on the Sybase URL for source-specific behavior, or use the matching environment variables as defaults. Increase `SYBASE_MAX_STR_LEN` only when selected character, decimal, date/time, or binary columns can exceed the default bound; lower `SYBASE_BATCH_SIZE` when raising `SYBASE_MAX_STR_LEN` for large LOB cells. The piecewise path still has a 64 MiB per-cell hard limit and is slower for affected queries because it switches that query from columnar block fetches to row-wise `SQLGetData`.
 If the ODBC driver reports truncation for a text-compatible value, ConnectorX returns an error instead of returning partial data.
 Arrow stream reads use the shared ODBC bounded producer queue documented in `docs/databases/odbc.md`; tune `SYBASE_BATCH_SIZE` and `SYBASE_MAX_CONNECTIONS` together to control throughput and stream memory.
 

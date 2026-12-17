@@ -33,7 +33,7 @@ def run(target, features, minimum, live):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    minimum = {"odbc": 22, "db2": 21, "sybase": 29}[backend]
+    minimum = {"odbc": 23, "db2": 21, "sybase": 29}[backend]
     live = mode == "live"
     if mode not in ("live", "offline"):
         raise SystemExit("expected live or offline")
@@ -43,6 +43,9 @@ if __name__ == "__main__":
         os.environ["CONNECTORX_FAIL_ON_SKIP"] = "1"
         if backend != "odbc":
             features += " src_odbc"
+    if backend == "sybase" and not live:
+        # The Unicode parity case needs both src_sybase and src_odbc.
+        minimum -= 1
     run("test_" + backend, features, minimum, live)
     if live and backend != "odbc":
         run("test_odbc_route_compare", features, 2, True)

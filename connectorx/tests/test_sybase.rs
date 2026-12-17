@@ -1326,47 +1326,58 @@ fn test_sybase_testcontainer_query_wrapping_count_range_and_partition() {
 
     let conn = test_db::sybase_odbc_url();
     let source_conn = parse_source(&conn, None).unwrap();
-    let query = sybase_partition_edge_query();
-
-    let count = count_query(&query, &OdbcSqlDialect::Sybase).unwrap();
-    let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
-    assert_single_i64(destination.arrow().unwrap(), 4);
-
-    let range = CXQuery::naked(
-        get_partition_range_query(query.as_str(), "TradeId", &OdbcSqlDialect::Sybase).unwrap(),
-    );
-    let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
-    let mut batches = destination.arrow().unwrap();
-    assert_eq!(batches.len(), 1);
-    let rb = batches.pop().unwrap();
-    assert_eq!(rb.num_rows(), 1);
-    assert_eq!(rb.num_columns(), 2);
-    assert_eq!(
-        rb.column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
+    for hint in ["", " HOLDLOCK"] {
+        let query = CXQuery::naked(
+            sybase_partition_edge_query()
+                .as_str()
+                .replace(" where ", &format!("{hint} where ")),
+        );
+        let original = get_arrow(&source_conn, None, &[query.clone()], None)
             .unwrap()
-            .value(0),
-        1
-    );
-    assert_eq!(
-        rb.column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        4
-    );
+            .arrow()
+            .unwrap();
+        assert_partition_trade_ids(&original);
 
-    let part = PartitionQuery::new(query.as_str(), "TradeId", None, None, 2);
-    let queries = partition(&part, &source_conn).unwrap();
-    assert_eq!(queries.len(), 2);
+        let count = count_query(&query, &OdbcSqlDialect::Sybase).unwrap();
+        let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
+        assert_single_i64(destination.arrow().unwrap(), 4);
 
-    let destination = get_arrow(&source_conn, Some(query.to_string()), &queries, None).unwrap();
-    let batches = destination.arrow().unwrap();
-    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-    assert_eq!(rows, 4);
-    assert_partition_trade_ids(&batches);
+        let range = CXQuery::naked(
+            get_partition_range_query(query.as_str(), "TradeId", &OdbcSqlDialect::Sybase).unwrap(),
+        );
+        let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
+        let mut batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        let rb = batches.pop().unwrap();
+        assert_eq!(rb.num_rows(), 1);
+        assert_eq!(rb.num_columns(), 2);
+        assert_eq!(
+            rb.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        assert_eq!(
+            rb.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            4
+        );
+
+        let part = PartitionQuery::new(query.as_str(), "TradeId", None, None, 2);
+        let queries = partition(&part, &source_conn).unwrap();
+        assert_eq!(queries.len(), 2);
+
+        let destination = get_arrow(&source_conn, Some(query.to_string()), &queries, None).unwrap();
+        let batches = destination.arrow().unwrap();
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, 4);
+        assert_partition_trade_ids(&batches);
+    }
 }
 
 #[test]

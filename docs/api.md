@@ -35,9 +35,11 @@ connectorx.read_sql(
 
 Generic ODBC, Sybase, and IBM Db2 use the Rust Arrow route. The default `return_type="pandas"` path reads a complete Arrow table first and then converts it to pandas in Python with `table.to_pandas(date_as_object=False, split_blocks=False)`, so both pandas and pyarrow must be installed for that path. Use `return_type="arrow"` when you want the `pyarrow.Table` directly, `return_type="polars"` for a Polars DataFrame, or `return_type="modin"`/`return_type="dask"` when you want ConnectorX to wrap the pandas result. Use `return_type="arrow_stream"` explicitly when you want a `pyarrow.RecordBatchReader`; ConnectorX does not implicitly convert an open stream to pandas.
 
+On M1 staging an empty ODBC table retains its column types and names. Decimal128 uses the reported precision and scale. Only zero digits may be discarded during rescaling. The legacy row parser can reject exact values outside its smaller decimal range. See the [staging limits](fork/m1.md) before selecting a batch size. After partial consumption close the reader and release all references. Cancellation takes effect between driver calls. Configure login and query timeouts for your driver.
+
 The lower-level row-wise pandas extension path is not supported for generic ODBC, Sybase, or IBM Db2. Use the public `connectorx.read_sql` wrapper so these sources stay on the direct Arrow path.
 
-For generic ODBC, Sybase, and Db2 Arrow-backed routes, `pre_execution_query` is executed on every ODBC connection ConnectorX opens for the read: once before metadata discovery and once before each partition query fetch. Use explicit `partition_range` values if the partition-range discovery query itself depends on session-local objects created by pre-execution SQL.
+For generic ODBC, Sybase, and Db2 Arrow-backed routes, `pre_execution_query` is executed on every ODBC connection ConnectorX opens for the read: once before metadata discovery and once before each partition query fetch. Automatic partition-range discovery also runs the pre-execution queries on its connection. Use explicit bounds to avoid this query.
 
 ## `ConnectionUrl`
 
