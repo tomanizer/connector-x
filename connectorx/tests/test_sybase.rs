@@ -1027,6 +1027,16 @@ fn test_sybase_testcontainer_binary_image_and_rowversion_fast_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&source_conn, None, &queries, 1024, None)
+            .unwrap();
+    stream.prepare();
+    let mut chunks = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        chunks.push(batch.unwrap());
+    }
+    let streamed = arrow::compute::concat_batches(&rb.schema(), &chunks).unwrap();
+    assert_eq!(streamed, rb);
     assert_sybase_binary_edge_batch(&rb);
 }
 
@@ -1056,6 +1066,16 @@ fn test_sybase_testcontainer_binary_image_piecewise_lob_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&source_conn, None, &queries, 1024, None)
+            .unwrap();
+    stream.prepare();
+    let mut chunks = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        chunks.push(batch.unwrap());
+    }
+    let streamed = arrow::compute::concat_batches(&rb.schema(), &chunks).unwrap();
+    assert_eq!(streamed, rb);
     assert_sybase_binary_edge_batch(&rb);
 }
 
@@ -1601,4 +1621,37 @@ fn test_sybase_fast_path_decimal_precision_and_scale() {
         .downcast_ref::<Decimal128Array>()
         .unwrap();
     assert_eq!(d18_4.value(0), 1_234_567); // 123.4567 * 10^4
+}
+
+#[test]
+fn test_sybase_wide_decimal_table_and_stream() {
+    if !use_sybase_testcontainer() {
+        test_db::skip("wide decimal needs the seeded sybase fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::sybase_odbc_url(), None).unwrap();
+    let queries = [CXQuery::naked(
+        "select cast(-1234567890123456789012345678.1234567890 as decimal(38,10)) as amount",
+    )];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (38, 10));
+    assert!(!amount.is_null(0));
+    assert_eq!(
+        amount.value(0),
+        -12345678901234567890123456781234567890_i128
+    );
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
 }

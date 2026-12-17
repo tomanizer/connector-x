@@ -999,3 +999,31 @@ fn test_db2_fast_path_decimal_precision_and_scale() {
         .unwrap();
     assert_eq!(n15_2.value(0), 9_999); // 99.99 * 10^2
 }
+
+#[test]
+fn test_db2_wide_decimal_table_and_stream() {
+    if !use_db2_testcontainer() {
+        test_db::skip("wide decimal needs the seeded db2 fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::db2_odbc_url(), None).unwrap();
+    let queries=[CXQuery::naked("select cast(-1234567890123456789012345.123456 as decimal(31,6)) as amount from sysibm.sysdummy1")];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (31, 6));
+    assert!(!amount.is_null(0));
+    assert_eq!(amount.value(0), -1234567890123456789012345123456_i128);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
+}

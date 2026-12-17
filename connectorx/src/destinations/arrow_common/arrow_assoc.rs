@@ -39,15 +39,30 @@ pub trait ArrowAssoc {
     fn field(header: &str) -> Field;
 }
 
-fn decimal_scale(dt: ArrowTypeSystem) -> Result<u32> {
-    match dt {
-        ArrowTypeSystem::Decimal128(_, _, scale) if scale >= 0 => Ok(scale as u32),
-        ArrowTypeSystem::Decimal128(_, _, scale) => {
-            Err(anyhow::anyhow!("negative Arrow decimal scale {scale}").into())
-        }
-        ArrowTypeSystem::Decimal(_) => Ok(DEFAULT_ARROW_DECIMAL_SCALE as u32),
-        _ => Err(anyhow::anyhow!("decimal scale requested for non-decimal type {dt:?}").into()),
+fn decimal_mantissa(value: Decimal, dt: ArrowTypeSystem) -> Result<i128> {
+    let ArrowTypeSystem::Decimal128(_, precision, scale) = dt else {
+        return Ok(decimal_to_i128(value, DEFAULT_ARROW_DECIMAL_SCALE as u32)?);
+    };
+    if precision == 0 || precision > 38 || scale < 0 || scale as u8 > precision {
+        return Err(anyhow::anyhow!("unsupported decimal metadata").into());
     }
+    let mut n = value.mantissa();
+    let scale = scale as u32;
+    if scale >= value.scale() {
+        n = n
+            .checked_mul(10_i128.pow(scale - value.scale()))
+            .ok_or_else(|| anyhow::anyhow!("decimal overflow"))?;
+    } else {
+        let divisor = 10_i128.pow(value.scale() - scale);
+        if n % divisor != 0 {
+            return Err(anyhow::anyhow!("inexact decimal rescale").into());
+        }
+        n /= divisor;
+    }
+    if n.unsigned_abs() >= 10_u128.pow(precision.into()) {
+        return Err(anyhow::anyhow!("decimal exceeds precision").into());
+    }
+    Ok(n)
 }
 
 macro_rules! impl_arrow_assoc {
@@ -117,7 +132,7 @@ impl ArrowAssoc for Decimal {
         value: Self,
         dt: ArrowTypeSystem,
     ) -> Result<()> {
-        builder.append_value(decimal_to_i128(value, decimal_scale(dt)?)?);
+        builder.append_value(decimal_mantissa(value, dt)?);
         Ok(())
     }
 
@@ -150,7 +165,7 @@ impl ArrowAssoc for Option<Decimal> {
         dt: ArrowTypeSystem,
     ) -> Result<()> {
         match value {
-            Some(v) => builder.append_option(Some(decimal_to_i128(v, decimal_scale(dt)?)?)),
+            Some(v) => builder.append_option(Some(decimal_mantissa(v, dt)?)),
             None => builder.append_null(),
         }
         Ok(())

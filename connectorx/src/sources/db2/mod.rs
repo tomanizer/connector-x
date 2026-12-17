@@ -337,7 +337,7 @@ impl OdbcTypePolicy for Db2TypeSystem {
                 max_bytes: max_str_len,
             },
             Db2TypeSystem::Date(_) => BufferDesc::Date { nullable },
-            Db2TypeSystem::Time(_) => BufferDesc::Time { nullable },
+            Db2TypeSystem::Time(_) => BufferDesc::Text { max_str_len: 32 },
             Db2TypeSystem::Timestamp(_) => BufferDesc::Timestamp { nullable },
         }
     }
