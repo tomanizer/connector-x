@@ -45,6 +45,7 @@ pub(crate) type OdbcBlockCursor = BlockCursor<OdbcCursor, ColumnarAnyBuffer>;
 pub(crate) const MAX_BATCH_SIZE: usize = 65_536;
 pub(crate) const MAX_STR_LEN: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_VARIABLE_COLUMN_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_BATCH_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OdbcLobStrategy {
@@ -129,7 +130,8 @@ pub(crate) fn connection_limiter(
     if max_connections == 0 {
         return Err(anyhow!("max_connections must be at least 1"));
     }
-    Ok(OdbcConnectionLimiter::new(max_connections))
+    // Bound concurrent driver buffers even for an unbounded partition list.
+    Ok(OdbcConnectionLimiter::new(max_connections.min(8)))
 }
 
 pub(crate) fn validate_batch_and_buffer_limits(
@@ -176,6 +178,76 @@ pub(crate) fn validate_batch_and_buffer_limits(
         ));
     }
     Ok(())
+}
+
+/// Bytes one row occupies in a bound ODBC column buffer, including its length
+/// indicator.
+fn buffer_desc_row_bytes(desc: BufferDesc) -> usize {
+    let indicator = std::mem::size_of::<isize>();
+    let value = match desc {
+        BufferDesc::Text { max_str_len } => max_str_len.saturating_add(1),
+        BufferDesc::WText { max_str_len } => max_str_len.saturating_add(1).saturating_mul(2),
+        BufferDesc::Binary { max_bytes } => max_bytes,
+        _ => 16,
+    };
+    value.saturating_add(indicator)
+}
+
+/// Returns the batch size to bind for `schema`, shrinking `batch_size` when the
+/// driver-reported column widths would make the batch buffers exceed
+/// `MAX_VARIABLE_COLUMN_BUFFER_BYTES` for one column or `MAX_BATCH_BUFFER_BYTES`
+/// in total. Driver widths are not capped by `max_str_len`, so a long/LOB column
+/// could otherwise reserve gigabytes per batch.
+pub(crate) fn bounded_batch_size<TS>(
+    source_name: &'static str,
+    schema: &[TS],
+    column_buffer_max_lens: &[usize],
+    names: &[String],
+    batch_size: usize,
+) -> Result<usize, anyhow::Error>
+where
+    TS: OdbcTypePolicy,
+{
+    if schema.len() != column_buffer_max_lens.len()
+        || schema.len() != names.len()
+        || batch_size == 0
+    {
+        return Err(anyhow!("inconsistent ODBC buffer metadata or empty batch"));
+    }
+    let mut widest = 0_usize;
+    let mut widest_index = 0_usize;
+    let mut row_bytes = 0_usize;
+    for (index, (ty, &max_len)) in schema.iter().zip(column_buffer_max_lens).enumerate() {
+        let bytes = buffer_desc_row_bytes(ty.buffer_desc(max_len));
+        row_bytes = row_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow!("ODBC row width overflow"))?;
+        if bytes > widest {
+            widest = bytes;
+            widest_index = index;
+        }
+    }
+    if row_bytes == 0 {
+        return Ok(batch_size);
+    }
+    let column_name = names
+        .get(widest_index)
+        .map(String::as_str)
+        .unwrap_or("<unnamed>");
+    if row_bytes > MAX_BATCH_BUFFER_BYTES || widest > MAX_VARIABLE_COLUMN_BUFFER_BYTES {
+        return Err(anyhow!(
+            "{source_name} column {column_name:?} (index {widest_index}) needs {widest} bytes per value, row needs {row_bytes} bytes exceeding the {MAX_BATCH_BUFFER_BYTES}-byte batch limit; use lob_strategy=piecewise or CAST/SUBSTR the column"
+        ));
+    }
+    let bounded = batch_size
+        .min(MAX_VARIABLE_COLUMN_BUFFER_BYTES / widest)
+        .min(MAX_BATCH_BUFFER_BYTES / row_bytes);
+    if bounded < batch_size {
+        log::warn!(
+            "{source_name} reducing ODBC batch size from {batch_size} to {bounded} rows: column {column_name:?} needs {widest} bytes per value and a row needs {row_bytes} bytes of bound buffers"
+        );
+    }
+    Ok(bounded)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -329,6 +401,12 @@ pub trait OdbcTypePolicy: TypeSystem + Copy + Debug {
     /// fallback for drivers that do not report useful metadata, not a cap on
     /// precise driver-reported widths.
     fn buffer_max_len(self, data_type: DataType, default_max_len: usize) -> usize {
+        if data_type
+            .column_size()
+            .is_some_and(|n| n.get() > usize::MAX / 4)
+        {
+            return usize::MAX;
+        }
         match self.buffer_desc(default_max_len) {
             BufferDesc::Text { .. } => data_type
                 .utf8_len()
@@ -585,8 +663,15 @@ where
             self.query.as_str(),
             self.execution_options,
         )?;
-        let buffer = ColumnarAnyBuffer::try_from_descs(
+        let batch_size = bounded_batch_size(
+            TS::source_name(),
+            &self.schema,
+            &self.column_buffer_max_lens,
+            &self.names,
             self.batch_size,
+        )?;
+        let buffer = ColumnarAnyBuffer::try_from_descs(
+            batch_size,
             self.schema
                 .iter()
                 .zip(&self.column_buffer_max_lens)
@@ -760,7 +845,7 @@ where
         }
 
         self.batch.nrows = 0;
-        if let Some(batch) = self.cursor.fetch()? {
+        if let Some(batch) = self.cursor.fetch_with_truncation_check(true)? {
             let num_rows = batch.num_rows();
             let num_cols = batch.num_cols();
             self.batch.nrows = num_rows;
@@ -1736,7 +1821,9 @@ where
     let mut cursor = execute_query::<E>(source_name, conn, query, execution_options)?;
     let buffer = TextRowSet::for_cursor(1, &mut cursor, Some(64))?;
     let mut cursor = cursor.bind_buffer(buffer)?;
-    let batch = cursor.fetch()?.ok_or_else(E::get_nrows_failed)?;
+    let batch = cursor
+        .fetch_with_truncation_check(true)?
+        .ok_or_else(E::get_nrows_failed)?;
     let raw_value = batch.at(0, 0).ok_or_else(E::get_nrows_failed)?;
     let parsed_value = parse_i64_with_ty::<E>(raw_value, "usize")?;
     Ok(usize::try_from(parsed_value)
@@ -2698,7 +2785,7 @@ mod tests {
     fn stream_queue_capacity_is_bounded_by_active_connections() {
         assert_eq!(stream_queue_capacity(1, 1), 2);
         assert_eq!(stream_queue_capacity(4, 2), 4);
-        assert_eq!(stream_queue_capacity(100, 100), 64);
+        assert_eq!(stream_queue_capacity(100, 100), 4);
     }
 
     #[cfg(feature = "dst_arrow")]
@@ -2739,6 +2826,49 @@ mod tests {
         assert!(sender
             .send(Ok(RecordBatch::new_empty(Arc::new(Schema::empty()))))
             .is_err());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
+    fn worker_panic_is_reported_once() {
+        let mut iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
+            Vec::new(),
+            Arc::new(Schema::empty()),
+            test_stream_plan(1, Arc::new(AtomicBool::new(false))),
+        );
+        iter.plan.take();
+        iter.sender.take();
+        iter.worker = Some(thread::spawn(|| panic!("injected")));
+        assert!(iter.next_batch().unwrap().is_err());
+        assert!(iter.next_batch().is_none());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
+    fn slow_reader_drop_releases_blocked_sender_and_permit() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plan = test_stream_plan(1, cancel.clone());
+        let limiter = plan.connection_limiter.clone();
+        let iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
+            Vec::new(),
+            Arc::new(Schema::empty()),
+            plan,
+        );
+        let tx = iter.sender.as_ref().unwrap().clone();
+        let empty = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        tx.send(Ok(empty.clone())).unwrap();
+        let permit = limiter.acquire();
+        let (done, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(tx.send(Ok(empty)).is_err());
+            drop(permit);
+            done.send(()).unwrap();
+        });
+        drop(iter);
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(*limiter.lock_active_connections(), 0);
     }
 
     #[cfg(feature = "dst_arrow")]
@@ -3137,6 +3267,87 @@ mod tests {
             ),
             12
         );
+    }
+
+    #[test]
+    fn rejects_overflow_including_one_oversized_row() {
+        let names = vec!["a".into(), "b".into()];
+        for width in [usize::MAX, MAX_BATCH_BUFFER_BYTES / 2] {
+            assert!(
+                bounded_batch_size("Test", &[TestType::Text; 2], &[width; 2], &names, 1).is_err()
+            );
+        }
+        assert!(bounded_batch_size("Test", &[TestType::Text], &[], &names, 1).is_err());
+        assert_eq!(
+            connection_limiter(None, usize::MAX)
+                .unwrap()
+                .max_connections(),
+            8
+        );
+    }
+
+    #[test]
+    fn bounded_batch_size_keeps_small_rows_unchanged() {
+        let names = vec!["id".to_string(), "name".to_string()];
+        let batch = bounded_batch_size(
+            "Test",
+            &[TestType::I32, TestType::Text],
+            &[0, 1020],
+            &names,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(batch, 1024);
+    }
+
+    #[test]
+    fn bounded_batch_size_shrinks_for_wide_driver_reported_columns() {
+        // A CLOB(1M)-style column: utf8_len reports 4 MiB per value, which at
+        // 1024 rows would reserve 4 GiB for one column.
+        let names = vec!["id".to_string(), "doc".to_string()];
+        let batch = bounded_batch_size(
+            "Test",
+            &[TestType::I32, TestType::Text],
+            &[0, 4 * 1024 * 1024],
+            &names,
+            1024,
+        )
+        .unwrap();
+        assert!(batch < 1024);
+        assert!(batch >= 1);
+        assert!(batch * (4 * 1024 * 1024 + 1) <= MAX_VARIABLE_COLUMN_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn bounded_batch_size_caps_total_row_buffers() {
+        // Many medium-width columns each fit, but together exceed the batch cap.
+        let schema = vec![TestType::WText; 64];
+        let max_lens = vec![32 * 1024; 64];
+        let names: Vec<String> = (0..64).map(|i| format!("c{i}")).collect();
+        let batch = bounded_batch_size("Test", &schema, &max_lens, &names, 4096).unwrap();
+        let row_bytes: usize = schema
+            .iter()
+            .zip(&max_lens)
+            .map(|(ty, &len)| buffer_desc_row_bytes(ty.buffer_desc(len)))
+            .sum();
+        assert!(batch < 4096);
+        assert!(batch * row_bytes <= MAX_BATCH_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn bounded_batch_size_rejects_single_values_beyond_the_column_limit() {
+        let names = vec!["blob".to_string()];
+        let err = bounded_batch_size(
+            "Test",
+            &[TestType::Binary],
+            &[MAX_VARIABLE_COLUMN_BUFFER_BYTES + 1],
+            &names,
+            1024,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"blob\""), "{err}");
+        assert!(err.contains("lob_strategy=piecewise"), "{err}");
     }
 
     #[test]
@@ -5041,7 +5252,55 @@ fn empty_owned_columns(ncols: usize) -> Vec<OdbcColumn> {
 }
 
 #[cfg(feature = "dst_arrow")]
+fn read_chunked<K: odbc_api::parameter::VarKind>(
+    row: &mut CursorRow<'_>,
+    number: u16,
+    out: &mut Vec<K::Element>,
+    limit: usize,
+    cancelled: &impl Fn() -> bool,
+) -> anyhow::Result<bool> {
+    use odbc_api::parameter::VarCell;
+    let width = std::mem::size_of::<K::Element>();
+    let mut chunk = [K::ZERO; 4096];
+    loop {
+        if cancelled() {
+            return Err(anyhow!("ODBC read cancelled"));
+        }
+        let mut cell = VarCell::<_, K>::from_buffer(&mut chunk[..], Indicator::NoTotal);
+        row.get_data(number, &mut cell)?;
+        match cell.indicator() {
+            Indicator::Null if out.is_empty() => return Ok(false),
+            Indicator::Null | Indicator::NoTotal => {
+                return Err(anyhow!("ambiguous SQLGetData length"))
+            }
+            Indicator::Length(bytes) => {
+                if bytes % width != 0
+                    || bytes > limit.saturating_sub(std::mem::size_of_val(out.as_slice()))
+                {
+                    return Err(anyhow!(
+                        "invalid SQLGetData length or piecewise batch limit exceeded"
+                    ));
+                }
+                let part = cell
+                    .as_slice()
+                    .ok_or_else(|| anyhow!("missing SQLGetData value"))?;
+                out.try_reserve_exact(bytes / width)?;
+                out.extend_from_slice(part);
+                if cell.is_complete() {
+                    return Ok(true);
+                }
+                if part.is_empty() {
+                    return Err(anyhow!("SQLGetData made no progress"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dst_arrow")]
 fn fetch_piecewise_cell<TS, E>(
+    remaining: usize,
+    cancelled: &impl Fn() -> bool,
     row: &mut CursorRow<'_>,
     column: &mut OdbcColumn,
     ty: TS,
@@ -5065,7 +5324,13 @@ where
             let mut value = Vec::new();
             push_piecewise_bytes::<E>(
                 column,
-                row.get_text(column_number, &mut value)?,
+                read_chunked::<odbc_api::parameter::Text>(
+                    row,
+                    column_number,
+                    &mut value,
+                    remaining,
+                    cancelled,
+                )?,
                 value,
                 TS::source_name(),
                 TS::max_str_len_env(),
@@ -5075,7 +5340,13 @@ where
         }
         BufferDesc::WText { .. } => {
             let mut chars = Vec::new();
-            if row.get_wide_text(column_number, &mut chars)? {
+            if read_chunked::<odbc_api::parameter::WideText>(
+                row,
+                column_number,
+                &mut chars,
+                remaining,
+                cancelled,
+            )? {
                 let mut bytes = Vec::with_capacity(chars.len().saturating_mul(2));
                 decode_utf16_to_utf8::<E>(
                     &chars,
@@ -5111,7 +5382,13 @@ where
             let mut value = Vec::new();
             push_piecewise_bytes::<E>(
                 column,
-                row.get_binary(column_number, &mut value)?,
+                read_chunked::<odbc_api::parameter::Binary>(
+                    row,
+                    column_number,
+                    &mut value,
+                    remaining,
+                    cancelled,
+                )?,
                 value,
                 TS::source_name(),
                 TS::max_str_len_env(),
@@ -5280,6 +5557,9 @@ where
     }
 
     let _connection_permit = connection_limiter.acquire();
+    if should_cancel() {
+        return Ok(());
+    }
     let cursor = execute_query_with_pre_execution::<E>(
         TS::source_name(),
         conn,
@@ -5318,6 +5598,7 @@ where
     Emit: FnMut(RecordBatch) -> Result<bool, E>,
     Cancel: Fn() -> bool,
 {
+    let mut remaining = MAX_BATCH_BUFFER_BYTES;
     let mut columns = empty_owned_columns(schema.len());
     let mut nrows = 0usize;
 
@@ -5326,7 +5607,12 @@ where
             break;
         };
         for (col_index, (&ty, column)) in schema.iter().zip(&mut columns).enumerate() {
+            remaining = remaining
+                .checked_sub(32)
+                .ok_or_else(|| anyhow!("piecewise row exceeds budget"))?;
             fetch_piecewise_cell::<TS, E>(
+                remaining,
+                &should_cancel,
                 &mut row,
                 column,
                 ty,
@@ -5335,10 +5621,15 @@ where
                 nrows,
                 replace_invalid_utf16,
             )?;
+            if let Some(Some(bytes)) = column.bytes(nrows) {
+                remaining = remaining
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| anyhow!("piecewise batch exceeds budget"))?;
+            }
         }
         nrows += 1;
 
-        if nrows >= batch_size {
+        if nrows >= batch_size || remaining < MAX_BATCH_BUFFER_BYTES / 2 {
             let record_batch = build_owned_record_batch::<TS, E>(
                 &columns,
                 names,
@@ -5350,6 +5641,7 @@ where
             if !emit_batch(record_batch)? {
                 return Ok(());
             }
+            remaining = MAX_BATCH_BUFFER_BYTES;
             columns = empty_owned_columns(schema.len());
             nrows = 0;
         }
@@ -5427,6 +5719,13 @@ where
     TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
     E: OdbcCoreError + Send,
 {
+    let batch_size = bounded_batch_size(
+        TS::source_name(),
+        schema,
+        column_buffer_max_lens,
+        names,
+        batch_size,
+    )?;
     let buffer = ColumnarAnyBuffer::try_from_descs(
         batch_size,
         schema
@@ -5436,7 +5735,7 @@ where
     )?;
     let mut cursor = cursor.bind_buffer(buffer)?;
 
-    while let Some(batch) = cursor.fetch()? {
+    while let Some(batch) = cursor.fetch_with_truncation_check(true)? {
         let record_batch = build_record_batch::<TS, E>(
             batch,
             names,
@@ -5588,7 +5887,7 @@ where
 #[cfg(feature = "dst_arrow")]
 fn stream_queue_capacity(max_connections: usize, partition_count: usize) -> usize {
     let active_connections = max_connections.min(partition_count.max(1)).max(1);
-    active_connections.saturating_mul(2).clamp(1, 64)
+    active_connections.saturating_mul(2).clamp(1, 4)
 }
 
 #[cfg(feature = "dst_arrow")]
@@ -5706,12 +6005,22 @@ where
         );
     }
     let _connection_permit = connection_limiter.acquire();
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let cursor = execute_query_with_pre_execution::<E>(
         TS::source_name(),
         conn,
         query,
         execution_options,
         Some(pre_execution_queries),
+    )?;
+    let batch_size = bounded_batch_size(
+        TS::source_name(),
+        schema,
+        column_buffer_max_lens,
+        names,
+        batch_size,
     )?;
     let buffer = ColumnarAnyBuffer::try_from_descs(
         batch_size,
@@ -5723,7 +6032,7 @@ where
     let mut cursor = cursor.bind_buffer(buffer)?;
 
     while !cancelled.load(Ordering::Acquire) {
-        let Some(batch) = cursor.fetch()? else {
+        let Some(batch) = cursor.fetch_with_truncation_check(true)? else {
             break;
         };
         if cancelled.load(Ordering::Acquire) {
