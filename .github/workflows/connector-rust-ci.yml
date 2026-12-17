@@ -45,6 +45,7 @@ jobs:
           cargo +stable check --locked --features dst_polars
           cargo +stable build --locked --features all
           cargo +stable doc --locked --no-deps --features all
+          cargo +stable test --locked -p connectorx --no-default-features --features "src_postgres src_dummy dst_arrow fptr" --test test_arrow -- --exact test_arrow arrow_destination_col_major
       - if: matrix.target == 'python'
         run: cargo build --locked --manifest-path connectorx-python/Cargo.toml
       - if: matrix.target == 'audit'
