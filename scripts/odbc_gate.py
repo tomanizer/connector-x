@@ -42,11 +42,20 @@ def run(target, features, minimum, live, selected=()):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    minimum = {"odbc": 24, "db2": 21, "sybase": 29}[backend]
+    floors = {"odbc": 24, "db2": 21, "sybase": 29}
+    if (backend, mode) == ("combined", "offline"):
+        features = "src_odbc src_db2 src_sybase dst_arrow fptr"
+        for name, floor in floors.items():
+            run("test_" + name, features, floor, False)
+        run("test_odbc_route_compare", features, 4, False)
+        raise SystemExit(0)
+    minimum = floors[backend]
     live = mode == "live"
     if mode == "configured":
         # Only request operations for which a connection is explicitly supplied.
         raw = "ODBC_CONN" if backend == "odbc" else backend.upper() + "_ODBC_CONN"
+        if not os.environ.get("ODBC_EXPECTED_ROWS"):
+            os.environ.pop("ODBC_EXPECTED_ROWS", None)
         selected = []
         if os.environ.get(raw):
             selected.append("test_odbc_arrow_route_with_raw_conn" if backend == "odbc"
