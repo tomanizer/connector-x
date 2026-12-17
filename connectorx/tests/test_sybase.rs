@@ -17,13 +17,15 @@ use connectorx::{
     partition::{partition, PartitionQuery},
     prelude::*,
     sources::sybase::{sybase_conn_string, SybaseOptions, SybaseSource, SybaseTypeSystem},
-    sql::{count_query, get_partition_range_query, single_col_partition_query, CXQuery},
+    sql::CXQuery,
+    sql_odbc::{
+        count_query, get_partition_range_query, single_col_partition_query, OdbcSqlDialect,
+    },
     transports::SybaseArrowTransport,
 };
 use odbc_api::{
     buffers::TextRowSet, environment, Connection, ConnectionOptions, Cursor, ResultSetMetadata,
 };
-use sqlparser::dialect::{GenericDialect, MsSqlDialect};
 
 mod test_db;
 
@@ -1223,7 +1225,9 @@ fn test_sybase_partition_query() {
 fn test_sybase_query_wrapping_sql_shapes() {
     let query = sybase_partition_edge_query();
 
-    let count_sql = count_query(&query, &MsSqlDialect {}).unwrap().to_string();
+    let count_sql = count_query(&query, &OdbcSqlDialect::Sybase)
+        .unwrap()
+        .to_string();
     assert!(count_sql.contains("SELECT count(*) FROM ("));
     assert!(count_sql.contains("[TradeId]"));
     assert!(count_sql.contains("[select]"));
@@ -1232,14 +1236,16 @@ fn test_sybase_query_wrapping_sql_shapes() {
     assert!(count_sql.contains("[TradeId] <= 4"));
     assert!(!count_sql.contains("ORDER BY"));
 
-    let range_sql = get_partition_range_query(query.as_str(), "TradeId", &MsSqlDialect {}).unwrap();
+    let range_sql =
+        get_partition_range_query(query.as_str(), "TradeId", &OdbcSqlDialect::Sybase).unwrap();
     assert!(range_sql.contains("SELECT min(CXTMPTAB_RANGE.TradeId), max(CXTMPTAB_RANGE.TradeId)"));
     assert!(range_sql.contains("FROM ("));
     assert!(range_sql.contains("[TradeId] <= 4"));
     assert!(!range_sql.contains("ORDER BY"));
 
     let part_sql =
-        single_col_partition_query(query.as_str(), "TradeId", 1, 3, &MsSqlDialect {}).unwrap();
+        single_col_partition_query(query.as_str(), "TradeId", 1, 3, &OdbcSqlDialect::Sybase)
+            .unwrap();
     assert!(part_sql.contains("SELECT * FROM ("));
     assert!(part_sql.contains("[TradeId] <= 4"));
     assert!(!part_sql.contains("ORDER BY"));
@@ -1253,13 +1259,15 @@ fn test_sybase_partition_query_wraps_union_all_inputs() {
                  union all \
                  select convert(int, 2) as id, convert(bit, 0) as flag";
 
-    let mssql_part = single_col_partition_query(query, "id", 1, 3, &MsSqlDialect {}).unwrap();
-    assert!(mssql_part.contains("UNION ALL"));
+    let mssql_part =
+        single_col_partition_query(query, "id", 1, 3, &OdbcSqlDialect::Sybase).unwrap();
+    assert!(mssql_part.contains("union all"));
     assert!(mssql_part.contains("1 <= CXTMPTAB_PART.id"));
     assert!(mssql_part.contains("CXTMPTAB_PART.id < 3"));
 
-    let generic_part = single_col_partition_query(query, "id", 1, 3, &GenericDialect {}).unwrap();
-    assert!(generic_part.contains("UNION ALL"));
+    let generic_part =
+        single_col_partition_query(query, "id", 1, 3, &OdbcSqlDialect::Generic).unwrap();
+    assert!(generic_part.contains("union all"));
     assert!(generic_part.contains("1 <= CXTMPTAB_PART.id"));
     assert!(generic_part.contains("CXTMPTAB_PART.id < 3"));
 }
@@ -1270,25 +1278,28 @@ fn test_sybase_count_query_wraps_union_all_inputs() {
                  union all \
                  select convert(int, 2) as id, convert(bit, 0) as flag";
 
-    let mssql_count = count_query(&CXQuery::naked(query), &MsSqlDialect {})
+    let mssql_count = count_query(&CXQuery::naked(query), &OdbcSqlDialect::Sybase)
         .unwrap()
         .to_string();
     assert!(mssql_count.contains("SELECT count(*) FROM ("));
-    assert!(mssql_count.contains("UNION ALL"));
+    assert!(mssql_count.contains("union all"));
     assert!(mssql_count.contains("CXTMPTAB_COUNT"));
 
-    let generic_count = count_query(&CXQuery::naked(query), &GenericDialect {})
+    let generic_count = count_query(&CXQuery::naked(query), &OdbcSqlDialect::Generic)
         .unwrap()
         .to_string();
     assert!(generic_count.contains("SELECT count(*) FROM ("));
-    assert!(generic_count.contains("UNION ALL"));
+    assert!(generic_count.contains("union all"));
     assert!(generic_count.contains("CXTMPTAB_COUNT"));
 
-    let wrapped_count = count_query(&CXQuery::Wrapped(query.to_string()), &MsSqlDialect {})
-        .unwrap()
-        .to_string();
+    let wrapped_count = count_query(
+        &CXQuery::Wrapped(query.to_string()),
+        &OdbcSqlDialect::Sybase,
+    )
+    .unwrap()
+    .to_string();
     assert!(wrapped_count.contains("SELECT count(*) FROM ("));
-    assert!(wrapped_count.contains("UNION ALL"));
+    assert!(wrapped_count.contains("union all"));
     assert!(wrapped_count.contains("CXTMPTAB_COUNT"));
 }
 
@@ -1307,12 +1318,12 @@ fn test_sybase_testcontainer_query_wrapping_count_range_and_partition() {
     let source_conn = parse_source(&conn, None).unwrap();
     let query = sybase_partition_edge_query();
 
-    let count = count_query(&query, &MsSqlDialect {}).unwrap();
+    let count = count_query(&query, &OdbcSqlDialect::Sybase).unwrap();
     let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
     assert_single_i64(destination.arrow().unwrap(), 4);
 
     let range = CXQuery::naked(
-        get_partition_range_query(query.as_str(), "TradeId", &MsSqlDialect {}).unwrap(),
+        get_partition_range_query(query.as_str(), "TradeId", &OdbcSqlDialect::Sybase).unwrap(),
     );
     let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
     let mut batches = destination.arrow().unwrap();

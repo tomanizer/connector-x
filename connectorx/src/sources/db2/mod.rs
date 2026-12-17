@@ -185,7 +185,7 @@ where
 
     #[throws(Db2SourceError)]
     fn result_rows(&mut self) -> Option<usize> {
-        self.state.result_rows(odbc_core::OdbcSqlDialect::Generic)?
+        self.state.result_rows(odbc_core::OdbcSqlDialect::Db2)?
     }
 
     fn names(&self) -> Vec<String> {
@@ -199,7 +199,7 @@ where
     #[throws(Db2SourceError)]
     fn partition(self) -> Vec<Self::Partition> {
         self.state
-            .partition(odbc_core::OdbcSqlDialect::Generic)
+            .partition(odbc_core::OdbcSqlDialect::Db2)
             .into_iter()
             .map(Db2SourcePartition::new)
             .collect()
@@ -504,7 +504,11 @@ pub(crate) fn db2_record_batch_iter(
 odbc_core::impl_odbc_arrow_policy!(Db2TypeSystem);
 
 fn db2_union_all_queries(queries: &[CXQuery<String>]) -> Option<Vec<CXQuery<String>>> {
-    if queries.len() <= 1 {
+    if queries.len() <= 1
+        || queries
+            .iter()
+            .any(|q| !crate::sql_odbc::can_union(q.as_str()))
+    {
         return None;
     }
 
