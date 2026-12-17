@@ -1,5 +1,7 @@
 # ODBC
 
+> **Experimental fork.** Validate vendor SQL before partitioning. Driver metadata can exceed configured buffer sizes. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
+
 ## Protocols
 
 * `binary`: ConnectorX uses ODBC block cursors and Arrow transports.
@@ -81,7 +83,7 @@ ConnectorX has three ODBC-backed routes:
 | Sybase / SAP ASE | `sybase://...` | you are validating a driver-specific issue, need an exact raw ODBC connection string, or are using an ASE-compatible driver before promoting it to the Sybase route. |
 | Other ODBC databases | `odbc://...` or a raw ODBC connection string | this is the normal route for databases without a dedicated ConnectorX source. |
 
-For Db2 and Sybase, prefer the dedicated route in production. The dedicated routes share the same direct Arrow ODBC fetch path as generic `odbc://`, so primitive, decimal, text, binary, and temporal columns are still fetched in ODBC batches and emitted as Arrow arrays without the older row-wise parser path. The dedicated routes add the database-specific policy on top: URL keyword normalization, source-specific timeout/buffer/fallback settings, source-specific unknown-type diagnostics, and the Db2 or Sybase SQL dialect used for count/range/partition query generation.
+For Db2 and Sybase, evaluate the dedicated route first. The dedicated routes share the same direct Arrow ODBC fetch path as generic `odbc://`, so primitive, decimal, text, binary, and temporal columns are still fetched in ODBC batches and emitted as Arrow arrays without the older row-wise parser path. The dedicated routes add the database-specific policy on top: URL keyword normalization, source-specific timeout/buffer/fallback settings, source-specific unknown-type diagnostics, and the Db2 or Sybase SQL dialect used for count/range/partition query generation.
 
 Arrow schemas are expected to match between a dedicated route and generic `odbc://` when the same ODBC driver reports the same standard metadata and the selected columns are supported by both policies. If a driver reports a vendor-specific type, the dedicated route may produce a source-specific error message or fallback policy while generic `odbc://` reports the generic ODBC policy. Cast vendor-specific columns in the query when exact cross-route schema equality matters.
 
@@ -175,14 +177,14 @@ For `return_type="arrow_stream"`, ConnectorX uses a bounded producer queue inste
 Tuning environment variables:
 
 * `ODBC_BATCH_SIZE`: rows per ODBC block fetch. Defaults to `1024`. Recommended range is `1024` to `16384`; hard maximum is `65536`.
-* `ODBC_MAX_STR_LEN`: maximum bytes bound per cell for ODBC text and binary buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
+* `ODBC_MAX_STR_LEN`: fallback width for ODBC text and binary buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
 * `ODBC_MAX_CONNECTIONS`: maximum active ODBC connections per source instance. Defaults to the number of partition queries, with a minimum of `1`.
 * `ODBC_LOGIN_TIMEOUT_SECS`: ODBC login timeout in seconds. Unset by default.
 * `ODBC_QUERY_TIMEOUT_SECS`: ODBC statement timeout in seconds. Unset by default.
 * `ODBC_LOB_STRATEGY`: `bounded` by default. Set to `piecewise` to fetch detected long or unknown-size text/binary columns with `SQLGetData` on Arrow table/stream reads.
 * `ODBC_TYPE_FALLBACK_TO_VARCHAR`: when `true`, map unknown or vendor-specific ODBC types to `String` instead of returning an error. Defaults to `false`.
 
-`ODBC_BATCH_SIZE * ODBC_MAX_STR_LEN` must not exceed `268435456` bytes, which caps the per-column allocation for variable-width ODBC buffers. If a workload needs very large text, binary, or LOB cells, lower `ODBC_BATCH_SIZE` when raising `ODBC_MAX_STR_LEN`.
+`ODBC_BATCH_SIZE * ODBC_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. Driver-reported widths can exceed this budget (see [#127](https://github.com/tomanizer/connector-x/issues/127)). If a workload needs very large text, binary, or LOB cells, lower `ODBC_BATCH_SIZE` when raising `ODBC_MAX_STR_LEN`.
 
 For URL-style generic ODBC, `max_connections=N`, `login_timeout_secs=N`, `query_timeout_secs=N`, and `lob_strategy=bounded|piecewise` override the matching environment variables for that source instance and are not passed through to the ODBC driver.
 
@@ -318,25 +320,17 @@ Set `ODBC_EXPECTED_ROWS` to assert the returned row count for live tests.
 
 ## CI And Live Coverage
 
-ODBC-family coverage is split into three explicit categories:
+These workflows have different scopes. Check [current availability and promotion requirements](../fork/operations.md).
 
 | Coverage kind | Where it runs | Expected result without credentials |
 | --- | --- | --- |
 | Compile/unit coverage | `connector-rust-ci` for `src_odbc`, `src_db2`, and `src_sybase` | Tests print `CONNECTORX_SKIP:` for env-gated live cases and still pass. The job summary records the platform ODBC manager library and registered driver names reported by the runner where Python is available. |
 | PostgreSQL ODBC testcontainer coverage | Ubuntu `connector-rust-ci` and manual `odbc-live` with `backend=postgres` or `backend=both` | Runs without repository secrets, using Docker testcontainers and psqlODBC. |
-| Release wheel ODBC runtime smoke | `release` verification on Linux x86_64/aarch64, macOS Intel/ARM, and Windows for each Python wheel | Installs the built wheel, imports `connectorx`, loads the platform ODBC manager, allocates an ODBC environment handle, and uploads JSON metadata with driver discovery output. |
+| Release wheel ODBC runtime smoke (disabled) | `release` verification on Linux x86_64/aarch64, macOS Intel/ARM, and Windows for each Python wheel | Installs the built wheel, imports `connectorx`, loads the platform ODBC manager, allocates an ODBC environment handle, and uploads JSON metadata with driver discovery output. |
 | Package index import smoke | Manual `import-test` across Linux, macOS, and Windows | Installs ConnectorX from the selected package index, imports `read_sql`, runs the same ODBC manager smoke test, and records summary/artifact metadata. |
 | Secret-backed live coverage | Manual `odbc-live` with `backend=sybase`, `db2`, `odbc`, or `both` | Fails before tests with a clear error if the selected backend secrets are missing. |
 
 The GitHub Actions job summary records which ODBC-family backends were skipped, exercised through PostgreSQL testcontainers, exercised against secret-backed live drivers, or smoke-tested at the ODBC manager layer. Runtime smoke artifacts are named `odbc-runtime-*` and include the OS, Python version, ODBC manager library candidate that loaded, `SQLAllocHandle(SQL_HANDLE_ENV)` result, and driver discovery output such as `odbcinst -j`/`odbcinst -q -d` on Unix-like runners or `Get-OdbcDriver` on Windows. In raw logs, grep for `CONNECTORX_SKIP:` to find env-gated tests that intentionally skipped, and `ODBC_COVERAGE:` for local `just` live-test output.
-
-Support tiers for driver/platform claims:
-
-| Tier | Meaning |
-| --- | --- |
-| Tested in no-secret CI | Generic ODBC with PostgreSQL through psqlODBC on Ubuntu, plus ODBC manager linkage smoke on release/import matrices. |
-| Tested with repository secrets or manual dispatch | Sybase, Db2, and arbitrary generic ODBC targets configured through the `odbc-live` workflow. |
-| Expected but user-validated | macOS and Windows database-specific drivers where CI proves the ODBC manager loads but the target commercial/vendor driver is supplied by the deployment. |
 
 Repository secrets for the manual `odbc-live` workflow:
 

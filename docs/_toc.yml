@@ -5,6 +5,12 @@ format: jb-book
 root: intro
 
 chapters:
+  - file: fork/index
+    sections:
+    - file: fork/reconciliation
+    - file: fork/operations
+    - file: fork/evaluation
+    - file: fork/decisions
   - file: install
   - file: api
   - file: benchmarks

@@ -1,5 +1,7 @@
 # Benchmarks
 
+For the fork decision, apply the [M2 protocol](fork/evaluation.md). The summaries below cannot establish full-value equality.
+
 ConnectorX includes historical TPC-H benchmarks and a newer ODBC driver comparison benchmark for the ODBC-backed database paths.
 
 ## ODBC Driver Comparison

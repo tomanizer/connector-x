@@ -1,4 +1,27 @@
-# ConnectorX [![status][ci_badge]][ci_page] [![discussions][discussion_badge]][discussion_page] [![Downloads][download_badge]][download_page]
+# ConnectorX for ODBC, Db2 and SAP ASE
+
+This experimental [downstream fork](https://github.com/tomanizer/connector-x)
+extends [SFU ConnectorX](https://github.com/sfu-db/connector-x) with generic
+ODBC, IBM Db2 and SAP/Sybase ASE. It adds direct Arrow and Arrow Stream
+reads, connection limits, queue backpressure, driver-specific conversions
+and route comparisons. The public Python API also materializes Polars and
+pandas results through Arrow.
+
+**Before use**, review the [fork guide and compatibility matrix](docs/fork/index.md).
+Wide decimals, ASE binary values with piecewise LOBs, partition SQL and
+driver-reported buffer widths have unresolved risks. Validate your driver
+and workload. Full correctness and performance qualification is planned
+for M2. Historical PostgreSQL results below apply to upstream workloads.
+
+- [Build and verify an internal wheel](docs/fork/operations.md) · [Driver setup](docs/databases/odbc.md)
+- [Reconciliation plan](docs/fork/reconciliation.md) · [Evaluation protocol](docs/fork/evaluation.md)
+- [Fork issues](https://github.com/tomanizer/connector-x/issues) · [Milestones](https://github.com/tomanizer/connector-x/milestones) · [Working agreements](AGENTS.md)
+
+## Upstream project and examples
+
+The following badges, public package, benchmarks and community links belong to upstream.
+
+[![status][ci_badge]][ci_page] [![discussions][discussion_badge]][discussion_page] [![Downloads][download_badge]][download_page]
 
 [ci_badge]: https://github.com/sfu-db/connector-x/workflows/ci/badge.svg
 [ci_page]: https://github.com/sfu-db/connector-x/actions
@@ -42,7 +65,9 @@ By default, we pushdown all joins from the same data source. More details for se
 
 Check out more detailed usage and examples [here](https://sfu-db.github.io/connector-x/api.html). A general introduction of the project can be found in this [blog post](https://towardsdatascience.com/connectorx-the-fastest-way-to-load-data-from-databases-a65d4d4062d5).
 
-# Installation
+# Installation for upstream
+
+For the ODBC fork, use the [internal build instructions](docs/fork/operations.md). The following command installs upstream.
 
 ```bash
 pip install connectorx
@@ -50,7 +75,7 @@ pip install connectorx
 
 Check out [here](https://sfu-db.github.io/connector-x/install.html#build-from-source-code) to see how to build python wheel from source.
 
-# Performance
+# Historical upstream performance
 
 We compared different solutions in Python that provides the `read_sql` function, by loading a 10x TPC-H lineitem table (8.6GB) from Postgres into a DataFrame, with 4 cores parallelism.
 
@@ -124,16 +149,16 @@ For more planned data sources, please check out our [discussion](https://github.
 Doc: https://sfu-db.github.io/connector-x/intro.html
 Rust docs: [stable](https://docs.rs/connectorx) [nightly](https://sfu-db.github.io/connector-x/connectorx/)
 
-# Next Plan
+# Fork roadmap
 
-Checkout our [discussion][discussion_page] to participate in deciding our next plan!
+See the [delivery milestones](docs/fork/index.md) and [architecture decisions](docs/fork/decisions.md).
 
 # Historical Benchmark Results
 
 https://sfu-db.github.io/connector-x/dev/bench/
 
 # Developer's Guide
-Please see [Developer's Guide](https://github.com/sfu-db/connector-x/blob/main/CONTRIBUTING.md) for information about developing ConnectorX.
+Please see [Developer's Guide](CONTRIBUTING.md) for information about developing ConnectorX.
 
 # Supports
 
