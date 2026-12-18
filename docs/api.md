@@ -182,3 +182,11 @@ table = cx.read_sql(conn, "select * from example", return_type="arrow")
   cx.read_sql({"db1": db1, "db2": db2}, query)
 
   ```
+
+### Native query pagination
+
+For native PostgreSQL reads, partitioning a paginated query applies
+the partition bounds to the selected page. Use a deterministic ordering
+with a unique tie-breaker to select the same rows in every partition.
+The combined output has no guaranteed order. A count over a compound
+query such as `UNION ALL` covers the entire result including duplicates.
