@@ -64,7 +64,8 @@ jobs:
       vars.CONNECTORX_VENDOR_FIXTURES_APPROVED == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: Db2 testcontainer
-    runs-on: ubuntu-latest
+    # IBM CLI requires libxml2.so.2, removed from Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CONNECTORX_DB2_TESTCONTAINER: "1"
@@ -87,7 +88,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y unixodbc unixodbc-dev pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
-          sudo apt-get install -y libaio1 || sudo apt-get install -y libaio1t64
+          sudo apt-get install -y libaio1t64
 
       - name: Install Db2 ODBC/CLI driver
         run: |
@@ -102,7 +103,10 @@ jobs:
           driver="$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
           test -f "$driver" || { echo "::error::$driver not found in the IBM clidriver package"; ls "$RUNNER_TEMP/db2/clidriver/lib"; exit 1; }
           printf '[IBM DB2 ODBC DRIVER]\nDescription=IBM DB2 ODBC CLI Driver\nDriver=%s\n' "$driver" | sudo tee -a /etc/odbcinst.ini
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/db2/clidriver/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/db2/clidriver/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          ldd "$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so" | tee "$RUNNER_TEMP/cli-libraries"
+          if grep -q 'not found' "$RUNNER_TEMP/cli-libraries"; then exit 1; fi
           odbcinst -q -d
           docker ps
 
