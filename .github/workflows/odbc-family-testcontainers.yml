@@ -49,6 +49,11 @@ jobs:
           docker tag "$image" datagrip/sybase:16.0
           docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
 
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Build a local test wheel for the seeded fixture
+        run: bash scripts/odbc_vendor_wheel.sh
       - name: Run seeded suite and route comparisons
         run: |
           rustc -Vv
@@ -88,6 +93,11 @@ jobs:
       - name: Verify Db2 fixture and register the full 64-bit CLI
         run: bash scripts/odbc_db2_ci.sh
 
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Build a local test wheel for the seeded fixture
+        run: bash scripts/odbc_vendor_wheel.sh
       - name: Run seeded suite and route comparisons
         run: |
           rustc -Vv

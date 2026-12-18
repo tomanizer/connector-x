@@ -592,6 +592,23 @@ pub fn postgres_odbc_conn() -> String {
     env::var("ODBC_CONN").expect("ODBC_CONN must be set")
 }
 
+#[cfg(any(feature = "src_db2", feature = "src_sybase"))]
+// Run only against a freshly initialized testcontainer. The private child
+// inherits the URL and raw connection set by test_db, never as arguments.
+fn check_installed_wheel(backend: &str) {
+    if let Some(python) = std::env::var_os("CONNECTORX_VENDOR_PYTHON") {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/odbc_vendor_smoke.py");
+        assert!(std::process::Command::new(python)
+            .arg("-I")
+            .arg(script)
+            .arg(backend)
+            .status()
+            .expect("launch vendor wheel probe")
+            .success());
+    }
+}
+
 #[cfg(feature = "src_db2")]
 pub fn db2_odbc_url() -> String {
     DB2_ODBC_INIT.call_once(|| {
@@ -693,6 +710,7 @@ pub fn db2_odbc_url() -> String {
             ),
         );
 
+        check_installed_wheel("db2");
         std::mem::forget(container);
     });
 
@@ -796,6 +814,7 @@ pub fn sybase_odbc_url() -> String {
             ),
         );
 
+        check_installed_wheel("sybase");
         std::mem::forget(container);
     });
 

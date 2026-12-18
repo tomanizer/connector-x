@@ -39,6 +39,14 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("private fixture detail", self.output.getvalue())
         self.assertIn("test_odbc_fixture", self.output.getvalue())
 
+    def test_vendor_metrics_require_one_complete_sanitized_result(self):
+        valid = "CX_VENDOR db2 sessions=8 rss_kib=123 drop_ms=24 worker_ms=12 timeout_ms=1044"
+        for invalid in ("", valid + " private", valid + "\n" + valid,
+                        valid.replace("db2", "sybase"), valid.replace("sessions=8", "sessions=9")):
+            with self.subTest(invalid=invalid), self.assertRaises(SystemExit):
+                odbc_gate.vendor_metrics(invalid, "db2")
+        self.assertEqual(odbc_gate.vendor_metrics("private\n" + valid, "db2"), valid)
+
     def test_manual_smoke_reports_filters(self):
         self.assertIn("filtered 5", self.check(filtered=5, selected=("test_a", "test_b")))
 
