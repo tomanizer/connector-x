@@ -57,22 +57,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get install -y curl tar gzip libxml2 libstdc++6
-          sudo apt-get install -y libaio1t64
-          mkdir -p "$RUNNER_TEMP/db2"
-          curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz -o "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
-          echo "77b754d19be2cd5c55f6feb8bd951c2b17aa6646289944855612c5a2ac555f55  $RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" -C "$RUNNER_TEMP/db2"
-          {
-            echo "[IBM DB2 ODBC DRIVER]"
-            echo "Description=IBM DB2 ODBC CLI Driver"
-            echo "Driver=$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
-          } | sudo tee -a /etc/odbcinst.ini
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/db2/clidriver/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          ldd "$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so" | tee "$RUNNER_TEMP/cli-libraries"
-          if grep -q 'not found' "$RUNNER_TEMP/cli-libraries"; then exit 1; fi
-          echo "- Db2 driver setup: registered IBM DB2 ODBC DRIVER from IBM clidriver." >> "$GITHUB_STEP_SUMMARY"
+          test "${{ vars.CONNECTORX_VENDOR_FIXTURES_APPROVED == 'true' }}" = true
+          sudo apt-get install -y libxml2 libstdc++6 libaio1t64
+          bash scripts/odbc_db2_ci.sh
 
       - name: Run live Sybase tests
         if: inputs.backend == 'sybase' || inputs.backend == 'both'

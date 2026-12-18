@@ -33,6 +33,8 @@ def run(target, features, minimum, live, selected=()):
             print("Failed test", name)
         for path in re.findall(r"panicked at ((?:connectorx/)?(?:tests|src)/[a-z0-9_/]+\.rs:\d+:\d+)", output):
             print("Assertion site", path)
+        for line in re.findall(r"ASE fixture batch ending at line (\d+) failed", output):
+            print("ASE fixture line", line)
         for tag in ("SQLGetData", "unsupported", "timeout", "truncated", "precision",
                     "invalid", "NoTotal", "HYT00", "HY000", "22003", "22001"):
             if any(tag in line for line in output.splitlines() if "Err" in line):

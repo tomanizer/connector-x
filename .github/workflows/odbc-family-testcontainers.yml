@@ -90,47 +90,14 @@ jobs:
           sudo apt-get install -y unixodbc unixodbc-dev pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
           sudo apt-get install -y libaio1t64
 
-      - name: Install Db2 ODBC/CLI driver
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/db2"
-          curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz -o "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
-          echo "77b754d19be2cd5c55f6feb8bd951c2b17aa6646289944855612c5a2ac555f55  $RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" | sha256sum --check
-          sha256sum "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
-          tar -xzf "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" -C "$RUNNER_TEMP/db2"
-          # unixODBC on 64-bit Linux needs libdb2o.so (64-bit SQLLEN); libdb2.so
-          # fails with SQLLEN conversion errors.
-          driver="$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
-          test -f "$driver" || { echo "::error::$driver not found in the IBM clidriver package"; ls "$RUNNER_TEMP/db2/clidriver/lib"; exit 1; }
-          printf '[IBM DB2 ODBC DRIVER]\nDescription=IBM DB2 ODBC CLI Driver\nDriver=%s\n' "$driver" | sudo tee -a /etc/odbcinst.ini
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/db2/clidriver/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          ldd "$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so" | tee "$RUNNER_TEMP/cli-libraries"
-          if grep -q 'not found' "$RUNNER_TEMP/cli-libraries"; then exit 1; fi
-          odbcinst -q -d
-          docker ps
-
-      - name: Verify fixture and driver before startup
-        run: |
-          set -euo pipefail
-          odbcinst -q -d -n "IBM DB2 ODBC DRIVER"
-          df -h /
-          test "$(df -Pk / | awk 'NR==2 {print $4}')" -ge 16000000
-          image="icr.io/db2_community/db2@sha256:c59268135d4d120f4a39f0a577f48f0acd199d8dbe89c95c45b290ac41f0fd8b"
-          docker pull --platform linux/amd64 "$image"
-          docker tag "$image" icr.io/db2_community/db2:latest
-          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
+      - name: Verify Db2 fixture and register the full 64-bit CLI
+        run: bash scripts/odbc_db2_ci.sh
 
       - name: Run seeded suite and route comparisons
         run: |
           rustc -Vv
           df -h /
           odbcinst -j
-          if test -x "$RUNNER_TEMP/db2/clidriver/bin/db2level"; then
-            "$RUNNER_TEMP/db2/clidriver/bin/db2level"
-          else
-            sha256sum "$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
-          fi
           dpkg-query -W unixodbc
           python3 scripts/odbc_gate.py db2 live
       - if: always()

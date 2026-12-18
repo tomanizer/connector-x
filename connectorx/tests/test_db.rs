@@ -739,11 +739,7 @@ pub fn sybase_odbc_url() -> String {
             .with_startup_timeout(Duration::from_secs(300))
             .with_env_var("SYBASE_PASSWORD", password.as_str())
             .with_env_var("SYBASE_SA_PASSWORD", password.as_str())
-            .with_env_var("SA_PASSWORD", password.as_str())
-            .with_mount(Mount::bind_mount(
-                init_script.to_string_lossy().into_owned(),
-                "/tmp/odbc_sybase.sql".to_string(),
-            ));
+            .with_env_var("SA_PASSWORD", password.as_str());
 
         let container = image.start().expect("start Sybase ODBC testcontainer");
         let host = container
@@ -768,21 +764,27 @@ pub fn sybase_odbc_url() -> String {
         );
         wait_for_odbc_ready(&odbc_conn, Duration::from_secs(300), "Sybase ODBC");
 
-        let init_cmd = format!(
-            "if [ -f /opt/sybase/SYBASE.sh ]; then . /opt/sybase/SYBASE.sh; fi; isql -Usa -P{} -SMYSYBASE -Dtempdb -Jutf8 -i /tmp/odbc_sybase.sql",
-            shell_single_quote(&password)
-        );
-        let mut exec = container
-            .exec(
-                ExecCommand::new(["bash", "-lc", init_cmd.as_str()])
-                    .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
-            )
-            .expect("exec Sybase init script");
-        let code = exec
-            .exit_code()
-            .expect("read Sybase init exit code")
-            .unwrap_or(-1);
-        assert_eq!(code, 0, "Sybase fixture initialization failed");
+        // The fixture has one standalone GO per batch. Send the UTF-8
+        // batches on the same tempdb connection, without a second CLI or
+        // a bind mount into the vendor image.
+        let seed = fs::read_to_string(init_script).expect("read ASE fixture");
+        let db = environment()
+            .unwrap()
+            .connect_with_connection_string(&odbc_conn, ConnectionOptions::default())
+            .expect("open ASE fixture session");
+        let mut sql = String::new();
+        for (line, text) in seed.lines().enumerate() {
+            if text.trim().eq_ignore_ascii_case("go") {
+                db.execute(sql.trim(), (), Some(30))
+                    .unwrap_or_else(|_| panic!("ASE fixture batch ending at line {} failed", line + 1));
+                sql.clear();
+            } else {
+                sql.push_str(text);
+                sql.push('\n');
+            }
+        }
+        assert!(sql.trim().is_empty(), "unterminated ASE fixture batch");
+        drop(db);
 
         env::set_var("SYBASE_ODBC_CONN", odbc_conn);
         env::set_var(
