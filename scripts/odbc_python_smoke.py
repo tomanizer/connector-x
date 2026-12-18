@@ -86,6 +86,14 @@ def check(port, password, cursor):
 
     for kind in ("arrow", "arrow_stream"):
         print("checking native PostgreSQL setup", kind, flush=True)
+        repeated = cx.read_sql(
+            native, "SELECT int4range(1, 2), int4range(3, 4), 7 AS x, 8 AS x",
+            return_type=kind,
+        )
+        if kind == "arrow_stream":
+            repeated = repeated.read_all()
+        assert repeated.column_names == ["int4range", "int4range", "x", "x"]
+        assert [c.to_pylist() for c in repeated.columns] == [["[1,2)"], ["[3,4)"], [7], [8]]
         rows = cx.read_sql(
             native, "SELECT x FROM cx_session_setup", return_type=kind,
             pre_execution_query=[
