@@ -8,10 +8,9 @@ and route comparisons. The public Python API also materializes Polars and
 pandas results through Arrow.
 
 **Before use**, review the [fork guide and compatibility matrix](docs/fork/index.md).
-Wide decimals, ASE binary values with piecewise LOBs, partition SQL and
-driver-reported buffer widths have unresolved risks. Validate your driver
-and workload. Full correctness and performance qualification is planned
-for M2. Historical PostgreSQL results below apply to upstream workloads.
+The [M1 record](docs/fork/m1.md) covers the exact builds, decimal and
+binary regressions, SQL restrictions and memory limits. Validate your
+driver and workload before use. M2 remains gated on M1 approval. Historical PostgreSQL results below apply to upstream workloads.
 
 - [Build and verify an internal wheel](docs/fork/operations.md) · [Driver setup](docs/databases/odbc.md)
 - [Reconciliation plan](docs/fork/reconciliation.md) · [Evaluation protocol](docs/fork/evaluation.md)

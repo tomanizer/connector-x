@@ -15,10 +15,14 @@ maintenance cost. The decision comes after M2.
 - To assess value, use the [M2 evaluation protocol](evaluation.md).
   [Decisions](decisions.md) record the governing choices.
 
-## Scope and evidence as of 17 December 2026
+## M1 qualification and the M0 baseline
 
-The [M1 staging record](m1.md) separates the proposed fixes from the M0
-baseline below. Vendor approval and fresh live evidence are still required.
+Read the [M1 qualification record](m1.md) for the tested revisions,
+environment, limits and temporary advisory exceptions. The M1 fixtures
+were authorised for disposable hosted Linux runners on 18 December.
+Approval to merge into main is a separate decision.
+
+The following table describes **historical M0 behavior** before the ports.
 
 | Route | Runtime and evidence | Limits |
 | --- | --- | --- |
