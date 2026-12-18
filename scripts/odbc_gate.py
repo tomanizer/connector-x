@@ -47,6 +47,8 @@ def run(target, features, minimum, live, selected=()):
             print("Assertion site", path)
         for state in re.findall(r"Observer SQLSTATE [A-Z0-9]{5}", output):
             print(state)
+        for precision in set(re.findall(r"unsupported temporal precision (-?[0-9]+)", output)):
+            print("Unsupported timestamp/time digits", precision)
         for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
             print(code)
         for line in re.findall(r"Vendor probe failed at line (\d+)", output):
@@ -68,7 +70,7 @@ def run(target, features, minimum, live, selected=()):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    floors = {"odbc": 26, "db2": 21, "sybase": 29}
+    floors = {"odbc": 26, "db2": 22, "sybase": 29}
     if (backend, mode) == ("combined", "offline"):
         features = "src_odbc src_db2 src_sybase dst_arrow fptr"
         for name, floor in floors.items():
