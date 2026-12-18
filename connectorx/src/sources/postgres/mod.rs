@@ -95,14 +95,9 @@ impl_produce_unimplemented!(
 
 );
 
-/// Wrap queries containing range or tsvector columns to cast those columns
-/// to `::text`. For example:
-///   SELECT * FROM orders WHERE id < 2
-/// becomes:
-///   SELECT "id", "period"::text, "name" FROM (SELECT * FROM orders WHERE id < 2) AS _cx_sub
-///
-/// This makes binary and cursor protocols work without type-specific FromSql
-/// implementations, and preserves the text representation for CSV and simple.
+/// Range and tsvector values need a text cast. Give the derived columns
+/// positional names because a result can contain repeated names, then
+/// restore each original name on the outer projection.
 fn maybe_rewrite_text_query(
     query: &CXQuery<String>,
     names: &[String],
@@ -122,21 +117,23 @@ fn maybe_rewrite_text_query(
         return query.clone();
     }
 
-    let cols: String = names
+    let aliases: Vec<_> = (0..names.len()).map(|i| format!("c{i}")).collect();
+    let cols = aliases
         .iter()
-        .zip(text_mask.iter())
-        .map(|(name, cast_to_text)| {
-            let quoted = quote_ident(name);
-            if *cast_to_text {
-                format!("{}::text", quoted)
-            } else {
-                quoted
-            }
+        .zip(names)
+        .zip(text_mask)
+        .map(|((alias, name), cast)| {
+            let suffix = if cast { "::text" } else { "" };
+            format!("{alias}{suffix} AS {}", quote_ident(name))
         })
         .collect::<Vec<_>>()
         .join(", ");
 
-    let rewritten = format!("SELECT {} FROM ({}) AS _cx_sub", cols, query.as_str());
+    let rewritten = format!(
+        "SELECT {cols} FROM ({}) AS _cx_sub({})",
+        query.as_str(),
+        aliases.join(", ")
+    );
     CXQuery::Wrapped(rewritten)
 }
 
@@ -165,7 +162,7 @@ mod text_rewrite_tests {
         let rewritten = maybe_rewrite_text_query(&q, &names, &schema);
         assert_eq!(
             rewritten.as_str(),
-            "SELECT \"plain\", \"a\"\"b\"::text FROM (SELECT 1) AS _cx_sub"
+            "SELECT c0 AS \"plain\", c1::text AS \"a\"\"b\" FROM (SELECT 1) AS _cx_sub(c0, c1)"
         );
     }
 
@@ -181,7 +178,7 @@ mod text_rewrite_tests {
             ];
             assert_eq!(
                 maybe_rewrite_text_query(&q, &names, &schema).as_str(),
-                "SELECT \"id\", \"a\"\"b\"::text, \"period\"::text FROM (SELECT * FROM documents WHERE id < 2) AS _cx_sub"
+                "SELECT c0 AS \"id\", c1::text AS \"a\"\"b\", c2::text AS \"period\" FROM (SELECT * FROM documents WHERE id < 2) AS _cx_sub(c0, c1, c2)"
             );
         }
     }

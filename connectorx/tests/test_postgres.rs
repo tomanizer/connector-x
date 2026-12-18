@@ -1666,3 +1666,50 @@ fn test_postgres_pre_execution_queries_result_rows() {
     source.set_pre_execution_queries(Some(&pre_execution_queries));
     assert_eq!(source.result_rows().unwrap(), Some(3));
 }
+
+#[test]
+fn duplicate_names_in_postgres_text_rewrite() {
+    // Require a fixture before entering test_types, which otherwise allows a skip.
+    let _fixture = test_db::postgres_url();
+    let sql = "SELECT int4range(1, 2), int4range(3, 4), 7 AS x, 8 AS x, 'word'::tsvector AS x";
+    let verify = |rows: Vec<RecordBatch>, _: &str| {
+        assert_eq!(rows.len(), 1);
+        let batch = &rows[0];
+        assert_eq!(batch.num_rows(), 1);
+        let schema = batch.schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>(),
+            ["int4range", "int4range", "x", "x", "x"]
+        );
+        for (idx, expected) in [(0, "[1,2)"), (1, "[3,4)"), (4, "'word'")] {
+            assert_eq!(
+                batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+        }
+        for (idx, expected) in [(2, 7), (3, 8)] {
+            assert_eq!(
+                batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+        }
+    };
+    test_types!("binary", sql, BinaryProtocol, verify);
+    test_types!("cursor", sql, CursorProtocol, verify);
+    test_types!("csv", sql, CSVProtocol, verify);
+    test_types!("simple", sql, SimpleProtocol, verify);
+}
