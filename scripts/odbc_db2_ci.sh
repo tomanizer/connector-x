@@ -21,6 +21,7 @@ sudo mkdir -p /opt/ibm/db2
 sudo docker cp "$cid:$root" /opt/ibm/db2/
 driver="$root/lib64/libdb2o.so"
 test -f "$driver"
+echo "92e8af9ed3aebee30fff4e048ad61931bc1eb9b37f54a67c669868b7cf6d0255  $driver" | sha256sum --check
 sha256sum "$driver"
 export LD_LIBRARY_PATH="$root/lib64:$root/lib64/icc${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"

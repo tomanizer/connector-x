@@ -45,7 +45,7 @@ jobs:
       - name: Install ODBC dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev tdsodbc odbc-postgresql freetds-bin freetds-dev pkg-config libssl-dev libkrb5-dev libclang-dev
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst tdsodbc odbc-postgresql freetds-bin freetds-dev pkg-config libssl-dev libkrb5-dev libclang-dev
           {
             echo "### ODBC live coverage"
             echo "- Requested backend: \`${{ inputs.backend }}\`"
@@ -135,7 +135,7 @@ jobs:
       - name: Install PostgreSQL ODBC dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev odbc-postgresql pkg-config libssl-dev libkrb5-dev libclang-dev
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst odbc-postgresql pkg-config libssl-dev libkrb5-dev libclang-dev
           odbcinst -q -d
           {
             echo "### ODBC live coverage"

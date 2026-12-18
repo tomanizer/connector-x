@@ -30,7 +30,7 @@ jobs:
       - name: Install unixODBC and FreeTDS
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev tdsodbc freetds-bin pkg-config libssl-dev libkrb5-dev libclang-dev
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst tdsodbc freetds-bin pkg-config libssl-dev libkrb5-dev libclang-dev
           if ! odbcinst -q -d | grep -qx '\[FreeTDS\]'; then
             driver="$(dpkg -L tdsodbc | grep -m1 'libtdsodbc.so$')"
             printf '[FreeTDS]\nDescription=FreeTDS ODBC driver\nDriver=%s\n' "$driver" | sudo tee -a /etc/odbcinst.ini
@@ -73,11 +73,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Free disk space for the Db2 image
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.1
 
@@ -87,7 +82,7 @@ jobs:
       - name: Install unixODBC
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
           sudo apt-get install -y libaio1t64
 
       - name: Verify Db2 fixture and register the full 64-bit CLI
