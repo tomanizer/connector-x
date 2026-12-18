@@ -70,6 +70,23 @@ def check_session_limit(url, cursor):
 
 
 def check(port, password, cursor):
+    native = cx.ConnectionUrl(
+        backend="postgresql", server="127.0.0.1", port=port, database="postgres",
+        username="postgres", password=password,
+    )
+    for kind in ("arrow", "arrow_stream"):
+        print("checking native PostgreSQL setup", kind, flush=True)
+        rows = cx.read_sql(
+            native, "SELECT x FROM cx_session_setup", return_type=kind,
+            pre_execution_query=[
+                "CREATE TEMPORARY TABLE cx_session_setup (x INTEGER)",
+                "INSERT INTO cx_session_setup VALUES (1)",
+            ],
+        )
+        if kind == "arrow_stream":
+            rows = rows.read_all()
+        assert rows.column(0).to_pylist() == [1]
+
     url = cx.ConnectionUrl(
         backend="odbc", server="127.0.0.1", port=port, database="postgres",
         username="postgres", password=password, driver="PostgreSQL Unicode",
@@ -183,6 +200,6 @@ if __name__ == "__main__":
             trace = trace.tb_next
         categories = ("decimal", "precision", "truncat", "driver", "authentication",
                       "timeout", "time out", "pre_execution", "encoding", "unsupported",
-                      "unexpected", "invalid", "syntax", "overflow", "parse", "connection")
+                      "already exists", "unexpected", "invalid", "syntax", "overflow", "parse", "connection")
         reasons = [word for word in categories if word in str(exc).lower()]
         raise SystemExit(f"Python smoke failed at line {trace.tb_lineno} ({type(exc).__name__}) {reasons}") from None

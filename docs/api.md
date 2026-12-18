@@ -39,6 +39,11 @@ On M1 staging an empty ODBC table retains its column types and names. Decimal128
 
 The lower-level row-wise pandas extension path is not supported for generic ODBC, Sybase, or IBM Db2. Use the public `connectorx.read_sql` wrapper so these sources stay on the direct Arrow path.
 
+For native PostgreSQL and MySQL reads, setup runs once on each physical
+connection used by the source, including before metadata discovery.
+Reusing the connection for counting or fetching keeps that setup. Different
+connections have independent sessions. Avoid side effects on shared tables.
+
 For generic ODBC, Sybase, and Db2 Arrow-backed routes, `pre_execution_query` is executed on every ODBC connection ConnectorX opens for the read: once before metadata discovery and once before each partition query fetch. Automatic partition-range discovery also runs the pre-execution queries on its connection. Use explicit bounds to avoid this query.
 
 ## `ConnectionUrl`

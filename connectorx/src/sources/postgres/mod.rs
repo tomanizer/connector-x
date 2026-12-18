@@ -36,6 +36,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Protocol - Binary based bulk load
@@ -247,15 +248,15 @@ where
     names: Vec<String>,
     schema: Vec<PostgresTypeSystem>,
     pg_schema: Vec<postgres::types::Type>,
-    pre_execution_queries: Option<Vec<String>>,
+    pre_execution_queries: Option<Arc<[String]>>,
     _protocol: PhantomData<P>,
 }
 
-/// Takes a connection from the pool and runs the pre-execution queries on it.
+/// Check out a connection and run setup once per session.
 #[throws(PostgresSourceError)]
 fn pooled_conn<C>(
     pool: &Pool<PgManager<C>>,
-    pre_execution_queries: &Option<Vec<String>>,
+    pre_execution_queries: &Option<Arc<[String]>>,
 ) -> PgConn<C>
 where
     C: MakeTlsConnect<Socket> + Clone + 'static + Sync + Send,
@@ -264,11 +265,9 @@ where
     <C::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
     let mut conn = pool.get()?;
-    if let Some(pre_queries) = pre_execution_queries {
-        for pre_query in pre_queries {
-            conn.query(pre_query, &[])?;
-        }
-    }
+    super::initialize_session(&mut conn, pre_execution_queries, |conn, sql| {
+        conn.query(sql, &[]).map(drop)
+    })?;
     conn
 }
 
@@ -329,7 +328,7 @@ where
     }
 
     fn set_pre_execution_queries(&mut self, pre_execution_queries: Option<&[String]>) {
-        self.pre_execution_queries = pre_execution_queries.map(|s| s.to_vec());
+        self.pre_execution_queries = pre_execution_queries.map(Arc::from);
     }
 
     #[throws(PostgresSourceError)]
