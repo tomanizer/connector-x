@@ -53,6 +53,7 @@ jobs:
           cargo install cargo-audit --locked
           cargo tree --locked --features all --duplicates
           cargo tree --locked --manifest-path connectorx-python/Cargo.toml --duplicates
+          python3 scripts/test_audit_locks.py
           python3 scripts/audit_locks.py
 
   connectors:

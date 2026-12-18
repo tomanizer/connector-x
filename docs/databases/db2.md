@@ -209,6 +209,15 @@ Arrow stream reads use the shared ODBC bounded producer queue documented in `doc
 
 For Arrow and Arrow stream reads, `pre_execution_query` statements run on every Db2 ODBC connection before metadata discovery and before each partition fetch. Use this for session settings or temp objects needed by the main query. If automatic partition-range discovery also depends on those settings, pass an explicit `partition_range`.
 
+## Linux qualification
+
+The [M1 evidence](../fork/m1.md) covers IBM CLI 12.1.6 with the full
+64-bit libdb2o.so client. The standalone Linux archive tested in M1
+lacked that library. Timestamp results preserve microseconds. Request
+a deliberate SQL conversion if higher precision cannot be represented.
+The observed one-second statement timeout took more than four seconds
+to report. Allow time for driver cancellation and disconnection.
+
 ## Testing And Benchmarking
 
 Only start the local Db2 Community container after approving its licence.

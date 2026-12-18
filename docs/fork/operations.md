@@ -29,6 +29,15 @@ and ASE workflow for actual runs on the candidate commit before promotion.
 Each vendor suite also exercises the generic route. Never count a disabled
 job or an offline skip as a successful driver check.
 
+For M1, check that the fork PR heads are trusted and isolated before setting
+`CONNECTORX_VENDOR_FIXTURES_APPROVED=true`. Limit the window to authorised
+runs. The jobs use read-only repository access, pinned server images,
+a local wheel and synthetic rows. No production connection or repository
+secret is needed. Review the numeric Python probe line and both Rust
+summaries for each vendor. Restore the variable to unset after the
+integration checks. A changed commit needs fresh approvals as applicable
+and a repeat of the full checks before merge.
+
 ## Evidence required for promotion
 
 Use [AGENTS.md](https://github.com/tomanizer/connector-x/blob/main/AGENTS.md) for local commands and

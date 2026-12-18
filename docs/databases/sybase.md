@@ -1,5 +1,11 @@
 # Sybase
 
+The [M1 evidence](../fork/m1.md) covers FreeTDS 1.5.5 with ASE 16 SP02
+on Linux. The mixed image and varbinary fixture passed bounded and
+piecewise reads, including exact stream bytes and NULL. Verify other
+driver versions and the SAP SDK independently.
+
+
 > **Experimental fork.** Avoid piecewise reads mixing LOBs and binary values. The staged hex decoder needs seeded FreeTDS verification. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
 
 ## Protocol
