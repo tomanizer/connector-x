@@ -1,0 +1,117 @@
+name: odbc-family-testcontainers
+on:
+  pull_request:
+    branches: [main, m1/staging]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  sybase:
+    if: >-
+      vars.CONNECTORX_VENDOR_FIXTURES_APPROVED == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    name: Sybase (FreeTDS) testcontainer
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CONNECTORX_SYBASE_TESTCONTAINER: "1"
+      CONNECTORX_FAIL_ON_SKIP: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
+
+      - name: Install unixODBC and FreeTDS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst tdsodbc freetds-bin pkg-config libssl-dev libkrb5-dev libclang-dev
+          if ! odbcinst -q -d | grep -qx '\[FreeTDS\]'; then
+            driver="$(dpkg -L tdsodbc | grep -m1 'libtdsodbc.so$')"
+            printf '[FreeTDS]\nDescription=FreeTDS ODBC driver\nDriver=%s\n' "$driver" | sudo tee -a /etc/odbcinst.ini
+          fi
+          odbcinst -q -d
+          docker ps
+
+      - name: Verify fixture and driver before startup
+        run: |
+          set -euo pipefail
+          odbcinst -q -d -n "FreeTDS"
+          df -h /
+          test "$(df -Pk / | awk 'NR==2 {print $4}')" -ge 10000000
+          image="datagrip/sybase@sha256:eaebcdaf257cb929943a7da1b4bcbe663f48eceadb06c742ea3a88dc0b8f57dd"
+          docker pull --platform linux/amd64 "$image"
+          docker tag "$image" datagrip/sybase:16.0
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Build a local test wheel for the seeded fixture
+        run: bash scripts/odbc_vendor_wheel.sh
+      - name: Run seeded suite and route comparisons
+        run: |
+          rustc -Vv
+          df -h /
+          odbcinst -j
+          dpkg-query -W unixodbc tdsodbc freetds-bin
+          python3 scripts/odbc_gate.py sybase live
+      - if: always()
+        run: docker image ls --digests --format '{{.Repository}} {{.Tag}} {{.Digest}}'
+
+  db2:
+    if: >-
+      vars.CONNECTORX_VENDOR_FIXTURES_APPROVED == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    name: Db2 testcontainer
+    # IBM CLI requires libxml2.so.2, removed from Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CONNECTORX_DB2_TESTCONTAINER: "1"
+      CONNECTORX_FAIL_ON_SKIP: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
+
+      - name: Install unixODBC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
+          sudo apt-get install -y libaio1t64
+
+      - name: Verify Db2 fixture and register the full 64-bit CLI
+        run: bash scripts/odbc_db2_ci.sh
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Build a local test wheel for the seeded fixture
+        run: bash scripts/odbc_vendor_wheel.sh
+      - name: Run seeded suite and route comparisons
+        run: |
+          rustc -Vv
+          df -h /
+          odbcinst -j
+          dpkg-query -W unixodbc
+          python3 scripts/odbc_gate.py db2 live
+      - if: always()
+        run: docker image ls --digests --format '{{.Repository}} {{.Tag}} {{.Digest}}'

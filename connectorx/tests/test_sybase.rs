@@ -6,7 +6,7 @@ use arrow::{
     array::Array,
     array::{
         BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
-        LargeBinaryArray, LargeStringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+        LargeBinaryArray, Time64MicrosecondArray, TimestampMicrosecondArray,
     },
     record_batch::RecordBatch,
 };
@@ -17,13 +17,15 @@ use connectorx::{
     partition::{partition, PartitionQuery},
     prelude::*,
     sources::sybase::{sybase_conn_string, SybaseOptions, SybaseSource, SybaseTypeSystem},
-    sql::{count_query, get_partition_range_query, single_col_partition_query, CXQuery},
+    sql::CXQuery,
+    sql_odbc::{
+        count_query, get_partition_range_query, single_col_partition_query, OdbcSqlDialect,
+    },
     transports::SybaseArrowTransport,
 };
 use odbc_api::{
     buffers::TextRowSet, environment, Connection, ConnectionOptions, Cursor, ResultSetMetadata,
 };
-use sqlparser::dialect::{GenericDialect, MsSqlDialect};
 
 mod test_db;
 
@@ -464,7 +466,7 @@ fn test_sybase_arrow_basic_types() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
+        test_db::skip("skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
         return;
     };
 
@@ -476,7 +478,7 @@ fn test_sybase_arrow_basic_types() {
         Dispatcher::<_, _, SybaseArrowTransport>::new(source, &mut destination, &queries, None);
     dispatcher.run().unwrap();
 
-    verify_arrow_results(destination.arrow().unwrap());
+    verify_arrow_results::<i32>(destination.arrow().unwrap());
 }
 
 #[test]
@@ -484,7 +486,7 @@ fn test_sybase_arrow_decimal_timestamp() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
+        test_db::skip("skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
         return;
     };
 
@@ -533,7 +535,7 @@ fn test_sybase_arrow_binary_time_and_nullable_values() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
+        test_db::skip("skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
         return;
     };
 
@@ -585,7 +587,7 @@ fn test_sybase_arrow_primitive_type_matrix() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
+        test_db::skip("skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
         return;
     };
 
@@ -672,7 +674,7 @@ fn test_sybase_arrow_date_money_and_text_variants() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
+        test_db::skip("skipping Sybase integration test: SYBASE_ODBC_CONN is not set");
         return;
     };
 
@@ -740,14 +742,14 @@ fn test_sybase_arrow_date_money_and_text_variants() {
     let char_v = rb
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(char_v.value(0).trim_end(), "xy");
 
     let text_v = rb
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(text_v.value(0), "long text value");
 }
@@ -757,9 +759,7 @@ fn test_sybase_testcontainer_time2_and_bit() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase TIME2/bit test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
-        );
+        test_db::skip("skipping Sybase TIME2/bit test: CONNECTORX_SYBASE_TESTCONTAINER is not set");
         return;
     }
 
@@ -814,8 +814,8 @@ fn test_sybase_driver_matrix_metadata_report() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_driver_matrix_conn() else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase driver matrix metadata test: SYBASE_ODBC_CONN or SYBASE_URL is not set"
+        test_db::skip(
+            "skipping Sybase driver matrix metadata test: SYBASE_ODBC_CONN or SYBASE_URL is not set"
         );
         return;
     };
@@ -834,8 +834,8 @@ fn test_sybase_testcontainer_temporal_type_family_and_nulls() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase temporal family test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase temporal family test: CONNECTORX_SYBASE_TESTCONTAINER is not set",
         );
         return;
     }
@@ -943,8 +943,8 @@ fn test_sybase_testcontainer_timestamp_rowversion_is_binary() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase timestamp rowversion test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase timestamp rowversion test: CONNECTORX_SYBASE_TESTCONTAINER is not set",
         );
         return;
     }
@@ -983,8 +983,8 @@ fn test_sybase_testcontainer_binary_image_and_rowversion_transport() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase binary/image test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase binary/image test: CONNECTORX_SYBASE_TESTCONTAINER is not set",
         );
         return;
     }
@@ -1012,8 +1012,8 @@ fn test_sybase_testcontainer_binary_image_and_rowversion_fast_path() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase binary/image fast-path test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase binary/image fast-path test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
         );
         return;
     }
@@ -1029,6 +1029,74 @@ fn test_sybase_testcontainer_binary_image_and_rowversion_fast_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&source_conn, None, &queries, 1024, None)
+            .unwrap();
+    stream.prepare();
+    let mut chunks = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        chunks.push(batch.unwrap());
+    }
+    let streamed = arrow::compute::concat_batches(&rb.schema(), &chunks).unwrap();
+    assert_eq!(streamed, rb);
+    assert_sybase_binary_edge_batch(&rb);
+}
+
+#[test]
+fn test_sybase_testcontainer_binary_image_piecewise_lob_path() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    if !use_sybase_testcontainer() {
+        test_db::skip(
+            "skipping Sybase binary/image piecewise test: CONNECTORX_SYBASE_TESTCONTAINER is not set",
+        );
+        return;
+    }
+
+    // The image column makes the piecewise SQLGetData path apply to every column,
+    // including the hex-encoded varbinary ones.
+    let mut conn = test_db::sybase_odbc_url();
+    conn.push(if conn.contains('?') { '&' } else { '?' });
+    conn.push_str("lob_strategy=piecewise");
+    let source_conn = parse_source(&conn, None).unwrap();
+    let queries = [CXQuery::naked(
+        "select fixed_bytes, variable_bytes, image_bytes, row_version \
+         from dbo.cx_odbc_binary_edge order by id",
+    )];
+    // Require the metadata which selects SQLGetData in this regression.
+    // A driver exposing only short buffers would otherwise test bounded mode twice.
+    {
+        let probe = environment()
+            .unwrap()
+            .connect_with_connection_string(
+                &test_db::sybase_odbc_conn(),
+                ConnectionOptions::default(),
+            )
+            .unwrap();
+        let mut cursor = probe
+            .execute(queries[0].as_str(), (), Some(10))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            cursor.col_data_type(3).unwrap(),
+            odbc_api::DataType::LongVarbinary { .. }
+        ));
+    }
+    let destination = get_arrow(&source_conn, None, &queries, None).unwrap();
+
+    let mut batches = destination.arrow().unwrap();
+    assert_eq!(batches.len(), 1);
+    let rb = batches.pop().unwrap();
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&source_conn, None, &queries, 1024, None)
+            .unwrap();
+    stream.prepare();
+    let mut chunks = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        chunks.push(batch.unwrap());
+    }
+    let streamed = arrow::compute::concat_batches(&rb.schema(), &chunks).unwrap();
+    assert_eq!(streamed, rb);
     assert_sybase_binary_edge_batch(&rb);
 }
 
@@ -1037,8 +1105,8 @@ fn test_sybase_testcontainer_unicode_text_transport() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase Unicode text transport test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase Unicode text transport test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
         );
         return;
     }
@@ -1055,7 +1123,7 @@ fn test_sybase_testcontainer_unicode_text_transport() {
     let mut result = destination.arrow().unwrap();
     assert_eq!(result.len(), 1);
     let rb = result.pop().unwrap();
-    assert_sybase_unicode_edge_batch(&rb);
+    assert_sybase_unicode_edge_batch::<i32>(&rb);
 }
 
 #[test]
@@ -1063,8 +1131,8 @@ fn test_sybase_testcontainer_unicode_text_fast_path() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase Unicode text fast-path test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase Unicode text fast-path test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
         );
         return;
     }
@@ -1077,7 +1145,7 @@ fn test_sybase_testcontainer_unicode_text_fast_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
-    assert_sybase_unicode_edge_batch(&rb);
+    assert_sybase_unicode_edge_batch::<i64>(&rb);
 }
 
 #[cfg(feature = "src_odbc")]
@@ -1086,8 +1154,8 @@ fn test_sybase_testcontainer_unicode_text_generic_odbc_fast_path() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase generic ODBC Unicode text test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase generic ODBC Unicode text test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
         );
         return;
     }
@@ -1100,7 +1168,7 @@ fn test_sybase_testcontainer_unicode_text_generic_odbc_fast_path() {
     let mut batches = destination.arrow().unwrap();
     assert_eq!(batches.len(), 1);
     let rb = batches.pop().unwrap();
-    assert_sybase_unicode_edge_batch(&rb);
+    assert_sybase_unicode_edge_batch::<i64>(&rb);
 }
 
 #[test]
@@ -1108,7 +1176,7 @@ fn test_sybase_get_arrow_route() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase get_arrow test: SYBASE_URL is not set");
+        test_db::skip("skipping Sybase get_arrow test: SYBASE_URL is not set");
         return;
     };
 
@@ -1121,7 +1189,7 @@ fn test_sybase_get_arrow_route() {
         result[0].schema().field(2).data_type(),
         &arrow::datatypes::DataType::LargeUtf8
     );
-    verify_arrow_results(result);
+    verify_arrow_results::<i64>(result);
 }
 
 #[test]
@@ -1129,9 +1197,7 @@ fn test_sybase_pre_execution_query_failure_is_reported() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_url() else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase pre-execution failure test: SYBASE_URL is not set"
-        );
+        test_db::skip("skipping Sybase pre-execution failure test: SYBASE_URL is not set");
         return;
     };
 
@@ -1152,7 +1218,7 @@ fn test_sybase_partition_query() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase partition test: SYBASE_URL is not set");
+        test_db::skip("skipping Sybase partition test: SYBASE_URL is not set");
         return;
     };
 
@@ -1178,7 +1244,9 @@ fn test_sybase_partition_query() {
 fn test_sybase_query_wrapping_sql_shapes() {
     let query = sybase_partition_edge_query();
 
-    let count_sql = count_query(&query, &MsSqlDialect {}).unwrap().to_string();
+    let count_sql = count_query(&query, &OdbcSqlDialect::Sybase)
+        .unwrap()
+        .to_string();
     assert!(count_sql.contains("SELECT count(*) FROM ("));
     assert!(count_sql.contains("[TradeId]"));
     assert!(count_sql.contains("[select]"));
@@ -1187,17 +1255,29 @@ fn test_sybase_query_wrapping_sql_shapes() {
     assert!(count_sql.contains("[TradeId] <= 4"));
     assert!(!count_sql.contains("ORDER BY"));
 
-    let range_sql = get_partition_range_query(query.as_str(), "TradeId", &MsSqlDialect {}).unwrap();
+    let range_sql =
+        get_partition_range_query(query.as_str(), "TradeId", &OdbcSqlDialect::Sybase).unwrap();
     assert!(range_sql.contains("SELECT min(CXTMPTAB_RANGE.TradeId), max(CXTMPTAB_RANGE.TradeId)"));
     assert!(range_sql.contains("FROM ("));
     assert!(range_sql.contains("[TradeId] <= 4"));
     assert!(!range_sql.contains("ORDER BY"));
 
     let part_sql =
-        single_col_partition_query(query.as_str(), "TradeId", 1, 3, &MsSqlDialect {}).unwrap();
+        single_col_partition_query(query.as_str(), "TradeId", 1, 3, &OdbcSqlDialect::Sybase)
+            .unwrap();
     assert!(part_sql.contains("SELECT * FROM ("));
     assert!(part_sql.contains("[TradeId] <= 4"));
     assert!(!part_sql.contains("ORDER BY"));
+    for rejected in [
+        "select top 4 TradeId from t",
+        "select TradeId from t order by TradeId",
+    ] {
+        assert!(count_query(&CXQuery::naked(rejected), &OdbcSqlDialect::Sybase).is_err());
+        assert!(get_partition_range_query(rejected, "TradeId", &OdbcSqlDialect::Sybase).is_err());
+        assert!(
+            single_col_partition_query(rejected, "TradeId", 1, 3, &OdbcSqlDialect::Sybase).is_err()
+        );
+    }
     assert!(part_sql.contains("1 <= CXTMPTAB_PART.TradeId"));
     assert!(part_sql.contains("CXTMPTAB_PART.TradeId < 3"));
 }
@@ -1208,13 +1288,15 @@ fn test_sybase_partition_query_wraps_union_all_inputs() {
                  union all \
                  select convert(int, 2) as id, convert(bit, 0) as flag";
 
-    let mssql_part = single_col_partition_query(query, "id", 1, 3, &MsSqlDialect {}).unwrap();
-    assert!(mssql_part.contains("UNION ALL"));
+    let mssql_part =
+        single_col_partition_query(query, "id", 1, 3, &OdbcSqlDialect::Sybase).unwrap();
+    assert!(mssql_part.contains("union all"));
     assert!(mssql_part.contains("1 <= CXTMPTAB_PART.id"));
     assert!(mssql_part.contains("CXTMPTAB_PART.id < 3"));
 
-    let generic_part = single_col_partition_query(query, "id", 1, 3, &GenericDialect {}).unwrap();
-    assert!(generic_part.contains("UNION ALL"));
+    let generic_part =
+        single_col_partition_query(query, "id", 1, 3, &OdbcSqlDialect::Generic).unwrap();
+    assert!(generic_part.contains("union all"));
     assert!(generic_part.contains("1 <= CXTMPTAB_PART.id"));
     assert!(generic_part.contains("CXTMPTAB_PART.id < 3"));
 }
@@ -1225,25 +1307,28 @@ fn test_sybase_count_query_wraps_union_all_inputs() {
                  union all \
                  select convert(int, 2) as id, convert(bit, 0) as flag";
 
-    let mssql_count = count_query(&CXQuery::naked(query), &MsSqlDialect {})
+    let mssql_count = count_query(&CXQuery::naked(query), &OdbcSqlDialect::Sybase)
         .unwrap()
         .to_string();
     assert!(mssql_count.contains("SELECT count(*) FROM ("));
-    assert!(mssql_count.contains("UNION ALL"));
+    assert!(mssql_count.contains("union all"));
     assert!(mssql_count.contains("CXTMPTAB_COUNT"));
 
-    let generic_count = count_query(&CXQuery::naked(query), &GenericDialect {})
+    let generic_count = count_query(&CXQuery::naked(query), &OdbcSqlDialect::Generic)
         .unwrap()
         .to_string();
     assert!(generic_count.contains("SELECT count(*) FROM ("));
-    assert!(generic_count.contains("UNION ALL"));
+    assert!(generic_count.contains("union all"));
     assert!(generic_count.contains("CXTMPTAB_COUNT"));
 
-    let wrapped_count = count_query(&CXQuery::Wrapped(query.to_string()), &MsSqlDialect {})
-        .unwrap()
-        .to_string();
+    let wrapped_count = count_query(
+        &CXQuery::Wrapped(query.to_string()),
+        &OdbcSqlDialect::Sybase,
+    )
+    .unwrap()
+    .to_string();
     assert!(wrapped_count.contains("SELECT count(*) FROM ("));
-    assert!(wrapped_count.contains("UNION ALL"));
+    assert!(wrapped_count.contains("union all"));
     assert!(wrapped_count.contains("CXTMPTAB_COUNT"));
 }
 
@@ -1252,55 +1337,66 @@ fn test_sybase_testcontainer_query_wrapping_count_range_and_partition() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase query wrapping test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase query wrapping test: CONNECTORX_SYBASE_TESTCONTAINER is not set",
         );
         return;
     }
 
     let conn = test_db::sybase_odbc_url();
     let source_conn = parse_source(&conn, None).unwrap();
-    let query = sybase_partition_edge_query();
-
-    let count = count_query(&query, &MsSqlDialect {}).unwrap();
-    let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
-    assert_single_i64(destination.arrow().unwrap(), 4);
-
-    let range = CXQuery::naked(
-        get_partition_range_query(query.as_str(), "TradeId", &MsSqlDialect {}).unwrap(),
-    );
-    let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
-    let mut batches = destination.arrow().unwrap();
-    assert_eq!(batches.len(), 1);
-    let rb = batches.pop().unwrap();
-    assert_eq!(rb.num_rows(), 1);
-    assert_eq!(rb.num_columns(), 2);
-    assert_eq!(
-        rb.column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
+    for hint in ["", " HOLDLOCK"] {
+        let query = CXQuery::naked(
+            sybase_partition_edge_query()
+                .as_str()
+                .replace(" where ", &format!("{hint} where ")),
+        );
+        let original = get_arrow(&source_conn, None, &[query.clone()], None)
             .unwrap()
-            .value(0),
-        1
-    );
-    assert_eq!(
-        rb.column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        4
-    );
+            .arrow()
+            .unwrap();
+        assert_partition_trade_ids(&original);
 
-    let part = PartitionQuery::new(query.as_str(), "TradeId", None, None, 2);
-    let queries = partition(&part, &source_conn).unwrap();
-    assert_eq!(queries.len(), 2);
+        let count = count_query(&query, &OdbcSqlDialect::Sybase).unwrap();
+        let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
+        assert_single_i64(destination.arrow().unwrap(), 4);
 
-    let destination = get_arrow(&source_conn, Some(query.to_string()), &queries, None).unwrap();
-    let batches = destination.arrow().unwrap();
-    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-    assert_eq!(rows, 4);
-    assert_partition_trade_ids(&batches);
+        let range = CXQuery::naked(
+            get_partition_range_query(query.as_str(), "TradeId", &OdbcSqlDialect::Sybase).unwrap(),
+        );
+        let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
+        let mut batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        let rb = batches.pop().unwrap();
+        assert_eq!(rb.num_rows(), 1);
+        assert_eq!(rb.num_columns(), 2);
+        assert_eq!(
+            rb.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        assert_eq!(
+            rb.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            4
+        );
+
+        let part = PartitionQuery::new(query.as_str(), "TradeId", None, None, 2);
+        let queries = partition(&part, &source_conn).unwrap();
+        assert_eq!(queries.len(), 2);
+
+        let destination = get_arrow(&source_conn, Some(query.to_string()), &queries, None).unwrap();
+        let batches = destination.arrow().unwrap();
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, 4);
+        assert_partition_trade_ids(&batches);
+    }
 }
 
 #[test]
@@ -1308,8 +1404,8 @@ fn test_sybase_testcontainer_query_wrapping_nested_subquery_partition() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_sybase_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase nested partition test: CONNECTORX_SYBASE_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Sybase nested partition test: CONNECTORX_SYBASE_TESTCONTAINER is not set",
         );
         return;
     }
@@ -1321,7 +1417,7 @@ fn test_sybase_testcontainer_query_wrapping_nested_subquery_partition() {
              select [TradeId] as TradeId, trade_label \
              from dbo.cx_odbc_partition_edge \
              where [TradeId] is not null \
-         ) nested_q where TradeId <= 4 order by TradeId",
+         ) nested_q where TradeId <= 4",
     );
     let part = PartitionQuery::new(query.as_str(), "TradeId", None, None, 2);
     let queries = partition(&part, &source_conn).unwrap();
@@ -1406,20 +1502,24 @@ fn assert_sybase_binary_edge_batch(rb: &RecordBatch) {
     assert_eq!(row_version.value(1).len(), 8);
 }
 
-fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
+fn assert_sybase_unicode_edge_batch<O: arrow::array::OffsetSizeTrait>(rb: &RecordBatch) {
     assert_eq!(rb.num_rows(), 2);
     assert_eq!(rb.num_columns(), 6);
     for index in 0..rb.num_columns() {
         assert_eq!(
             rb.schema().field(index).data_type(),
-            &arrow::datatypes::DataType::LargeUtf8
+            &if O::IS_LARGE {
+                arrow::datatypes::DataType::LargeUtf8
+            } else {
+                arrow::datatypes::DataType::Utf8
+            }
         );
     }
 
     let varchar_text = rb
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(varchar_text.value(0), "plain varchar");
     assert!(varchar_text.is_null(1));
@@ -1427,7 +1527,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let text_v = rb
         .column(1)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(text_v.value(0).len(), 1200);
     assert!(text_v.value(0).chars().all(|ch| ch == 't'));
@@ -1436,7 +1536,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let unichar_v = rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(unichar_v.value(0).trim_end(), "Grusse");
     assert!(unichar_v.is_null(1));
@@ -1444,7 +1544,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let univarchar_v = rb
         .column(3)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(univarchar_v.value(0), "Grüße Tokyo");
     assert!(univarchar_v.is_null(1));
@@ -1452,7 +1552,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let long_univarchar_v = rb
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(long_univarchar_v.value(0).len(), 1200);
     assert!(long_univarchar_v.value(0).chars().all(|ch| ch == 'u'));
@@ -1461,7 +1561,7 @@ fn assert_sybase_unicode_edge_batch(rb: &RecordBatch) {
     let unitext_as_univarchar = rb
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap();
     assert_eq!(unitext_as_univarchar.value(0), "Unitext Grüße Tokyo");
     assert!(unitext_as_univarchar.is_null(1));
@@ -1494,7 +1594,7 @@ fn assert_partition_trade_ids(batches: &[RecordBatch]) {
     assert_eq!(ids, vec![1, 2, 3, 4]);
 }
 
-fn verify_arrow_results(mut result: Vec<RecordBatch>) {
+fn verify_arrow_results<O: arrow::array::OffsetSizeTrait>(mut result: Vec<RecordBatch>) {
     assert_eq!(result.len(), 1);
     let rb = result.pop().unwrap();
     assert_eq!(rb.num_rows(), 2);
@@ -1517,9 +1617,11 @@ fn verify_arrow_results(mut result: Vec<RecordBatch>) {
     assert!(rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap()
-        .eq(&LargeStringArray::from(vec!["alpha", "beta"])));
+        .eq(&arrow::array::GenericStringArray::<O>::from(vec![
+            "alpha", "beta"
+        ])));
 }
 
 /// Test that `get_arrow` (which routes through `sybase_get_arrow`) preserves the exact
@@ -1532,7 +1634,7 @@ fn test_sybase_fast_path_decimal_precision_and_scale() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = sybase_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Sybase fast-path decimal test: SYBASE_URL is not set");
+        test_db::skip("skipping Sybase fast-path decimal test: SYBASE_URL is not set");
         return;
     };
 
@@ -1576,4 +1678,37 @@ fn test_sybase_fast_path_decimal_precision_and_scale() {
         .downcast_ref::<Decimal128Array>()
         .unwrap();
     assert_eq!(d18_4.value(0), 1_234_567); // 123.4567 * 10^4
+}
+
+#[test]
+fn test_sybase_wide_decimal_table_and_stream() {
+    if !use_sybase_testcontainer() {
+        test_db::skip("wide decimal needs the seeded sybase fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::sybase_odbc_url(), None).unwrap();
+    let queries = [CXQuery::naked(
+        "select cast(-1234567890123456789012345678.1234567890 as decimal(38,10)) as amount",
+    )];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (38, 10));
+    assert!(!amount.is_null(0));
+    assert_eq!(
+        amount.value(0),
+        -12345678901234567890123456781234567890_i128
+    );
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
 }

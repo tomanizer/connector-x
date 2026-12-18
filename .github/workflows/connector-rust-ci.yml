@@ -1,151 +1,162 @@
 name: connector-rust-ci
-
 on:
   pull_request:
-    branches:
-      - main
-      - prerelease
+    branches: [main, prerelease, m1/staging]
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      target_os:
-        description: OS runner to use for a manual connector check
-        required: true
-        default: ubuntu-latest
-        type: choice
-        options:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
+
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  connector-rust:
-    name: connector-rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  build:
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.target_os) || '["ubuntu-latest"]') }}
-
+        target: [stable, pinned, python, audit]
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy, rustfmt
+          toolchain: ${{ matrix.target == 'stable' && 'stable' || '1.100.1' }}
+          components: rustfmt, clippy
+      - run: |
+          rustc -Vv
+          sudo apt-get update
+          sudo apt-get install -y unixodbc-dev libkrb5-dev libclang-dev pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
+      - if: matrix.target == 'pinned'
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path connectorx-python/Cargo.toml -- --check
+          cargo check --locked -p connectorx --no-default-features --features "src_sqlite dst_arrow fptr"
+          cargo test --locked -p connectorx --features "src_sqlite dst_arrow" --lib
+      - name: Native PostgreSQL and MySQL session setup
+        if: matrix.target == 'pinned'
+        run: |
+          cargo test --locked -p connectorx --no-default-features --features "src_mysql src_postgres dst_arrow fptr" --test test_session_setup -- --test-threads=1
+      - if: matrix.target == 'stable'
+        run: |
+          cargo +stable check --locked --features dst_polars
+          cargo +stable build --locked --features all
+          cargo +stable doc --locked --no-deps --features all
+          cargo +stable test --locked -p connectorx --no-default-features --features "src_postgres src_dummy dst_arrow fptr" --test test_arrow -- --exact test_arrow arrow_destination_col_major
+      - if: matrix.target == 'python'
+        run: cargo build --locked --manifest-path connectorx-python/Cargo.toml
+      - if: matrix.target == 'audit'
+        run: |
+          cargo install cargo-audit --locked
+          cargo tree --locked --features all --duplicates
+          cargo tree --locked --manifest-path connectorx-python/Cargo.toml --duplicates
+          python3 scripts/test_audit_locks.py
+          python3 scripts/audit_locks.py
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+  connectors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y unixodbc unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
+          python3 scripts/test_odbc_gate.py
+          python3 scripts/test_odbc_worker.py
+          python3 scripts/odbc_runtime_smoke.py --summary "$GITHUB_STEP_SUMMARY"
+      - name: Individual and combined features
+        run: |
+          for src in odbc db2 sybase; do
+            features="src_$src dst_arrow fptr"
+            cargo check --locked -p connectorx --no-default-features --features "$features"
+            cargo clippy --locked -p connectorx --no-default-features --features "$features"
+            cargo test --locked -p connectorx --no-default-features --features "$features" --lib
+            python3 scripts/odbc_gate.py "$src" offline
+          done
+          features="src_odbc src_db2 src_sybase dst_arrow fptr"
+          cargo check --locked -p connectorx --no-default-features --features "$features" --benches
+          cargo clippy --locked -p connectorx --no-default-features --features "$features"
+          cargo test --locked -p connectorx --no-default-features --features "$features" --lib
+          python3 scripts/odbc_gate.py combined offline
+      - name: PostgreSQL via psqlODBC
+        run: RAYON_NUM_THREADS=1 python3 scripts/odbc_gate.py odbc live
 
-      - name: Install Linux ODBC dependencies
-        if: runner.os == 'Linux'
+  platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'macOS'
+        run: brew list unixodbc >/dev/null || brew install unixodbc
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python scripts/odbc_runtime_smoke.py
+      - run: cargo check --locked -p connectorx --lib --no-default-features --features "src_odbc src_db2 src_sybase dst_arrow fptr"
+
+  python-consumers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      RAYON_NUM_THREADS: 1
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: connectorx-python
+      - name: Build and install an isolated local wheel
+        working-directory: connectorx-python
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev odbc-postgresql pkg-config libssl-dev libkrb5-dev libclang-dev
-
-      - name: Install macOS ODBC dependencies
-        if: runner.os == 'macOS'
-        run: brew install unixodbc
-
-      - name: Check formatting
-        if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-
-      - name: Initialize ODBC-family coverage summary
-        shell: bash
-        run: echo "### ODBC-family coverage" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Record ODBC runtime metadata
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/odbc_runtime_smoke.py \
-            --json "odbc-runtime-${{ runner.os }}.json" \
-            --summary "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v7
-        if: always() && runner.os != 'Windows'
-        with:
-          name: "connector-rust-odbc-runtime-${{ runner.os }}"
-          path: "odbc-runtime-${{ runner.os }}.json"
-          if-no-files-found: warn
-
-      - name: Check Sybase connector
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! grep -q 'src_sybase' connectorx/Cargo.toml; then
-            echo "src_sybase is not present on this branch; skipping Sybase connector checks."
-            echo "- Sybase: skipped because src_sybase is absent on this branch." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          features="src_sybase dst_arrow fptr"
-          cargo check -p connectorx --no-default-features --features "$features"
-          cargo clippy -p connectorx --no-default-features --features "$features"
-          cargo test -p connectorx --no-default-features --features "$features" --test test_sybase -- --nocapture
-          if [ "$RUNNER_OS" != "Windows" ]; then
-            cargo bench -p connectorx --no-default-features --features "$features" --bench sybase_odbc --no-run
+          sudo apt-get install -y unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
+          dpkg-query -W unixodbc-dev odbc-postgresql
+          if [[ "${{ matrix.python }}" == "3.10" ]]; then
+            uv venv --python 3.10
+            uv pip install maturin==1.16.0 psycopg2-binary==2.9.13 pyarrow==22.0.0 pandas==2.3.3 polars==1.35.2 pytest==9.0.2
           else
-            echo "Skipping Sybase benchmark build on Windows because pprof does not compile there."
+            uv sync --frozen
           fi
-          echo "- Sybase: compile/clippy/unit coverage ran. Live tests are env-gated and print CONNECTORX_SKIP when SYBASE_* variables are absent." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Check Db2 connector
-        shell: bash
+          .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out "$RUNNER_TEMP/wheels"
+          sha256sum "$RUNNER_TEMP"/wheels/*.whl Cargo.lock ../Cargo.lock
+          uv pip install --no-index --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/connectorx-python/.venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/odbc_python_smoke.py"
+      - name: URL and dispatch regressions
+        working-directory: connectorx-python
         run: |
-          set -euo pipefail
-          if ! grep -q 'src_db2' connectorx/Cargo.toml; then
-            echo "src_db2 is not present on this branch; skipping Db2 connector checks."
-            echo "- Db2: skipped because src_db2 is absent on this branch." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          source .venv/bin/activate
+          maturin develop --uv --locked
+          python -m pytest -q connectorx/tests/test_connection_url.py
 
-          features="src_db2 dst_arrow fptr"
-          cargo check -p connectorx --no-default-features --features "$features"
-          cargo clippy -p connectorx --no-default-features --features "$features"
-          cargo test -p connectorx --no-default-features --features "$features" --test test_db2 -- --nocapture
-          if [ "$RUNNER_OS" != "Windows" ]; then
-            cargo bench -p connectorx --no-default-features --features "$features" --bench db2_odbc --no-run
-          else
-            echo "Skipping Db2 benchmark build on Windows because pprof does not compile there."
-          fi
-          echo "- Db2: compile/clippy/unit coverage ran. Live tests are env-gated and print CONNECTORX_SKIP when DB2_* variables are absent." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Check generic ODBC connector
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! grep -q 'src_odbc' connectorx/Cargo.toml; then
-            echo "src_odbc is not present on this branch; skipping generic ODBC connector checks."
-            echo "- Generic ODBC: skipped because src_odbc is absent on this branch." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          features="src_odbc dst_arrow fptr"
-          cargo check -p connectorx --no-default-features --features "$features"
-          cargo clippy -p connectorx --no-default-features --features "$features"
-          cargo test -p connectorx --no-default-features --features "$features" --test test_odbc -- --nocapture
-          echo "- Generic ODBC: compile/clippy/unit coverage ran. Env-gated live tests print CONNECTORX_SKIP when ODBC_* variables are absent." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Run generic ODBC PostgreSQL testcontainer coverage
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          CONNECTORX_ODBC_TESTCONTAINER: "1"
-        run: |
-          set -euo pipefail
-          if ! grep -q 'src_odbc' connectorx/Cargo.toml; then
-            echo "src_odbc is not present on this branch; skipping PostgreSQL ODBC testcontainer checks."
-            echo "- Generic ODBC PostgreSQL testcontainer: skipped because src_odbc is absent." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          docker ps
-          odbcinst -q -d
-          cargo test -p connectorx --no-default-features --features "src_odbc dst_arrow fptr" --test test_odbc -- --nocapture --test-threads=1
-          echo "- Generic ODBC PostgreSQL testcontainer: live driver coverage ran with CONNECTORX_ODBC_TESTCONTAINER=1 and no repository secrets." >> "$GITHUB_STEP_SUMMARY"
+  connector-rust:
+    name: connector-rust (ubuntu-latest)
+    needs: [build, connectors, python-consumers]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }}" = success && test "${{ needs.connectors.result }}" = success && test "${{ needs.python-consumers.result }}" = success

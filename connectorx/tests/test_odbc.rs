@@ -12,7 +12,7 @@ use arrow::{
 use chrono::NaiveDateTime;
 use connectorx::{
     destinations::arrow::ArrowDestination,
-    get_arrow::{get_arrow, new_record_batch_iter, new_record_batch_iter_result},
+    get_arrow::{get_arrow, new_record_batch_iter},
     partition::{partition, PartitionQuery},
     prelude::*,
     sources::odbc::{odbc_conn_string, OdbcSource},
@@ -102,7 +102,9 @@ fn assert_expected_rows(batches: &[arrow::record_batch::RecordBatch]) {
 
 fn assert_postgres_testcontainer_rows(batches: &[arrow::record_batch::RecordBatch]) {
     if batches.iter().any(|batch| batch.num_columns() < 3) {
-        eprintln!("CONNECTORX_SKIP: skipping default PostgreSQL row assertion: query returned fewer than 3 columns");
+        test_db::skip(
+            "skipping default PostgreSQL row assertion: query returned fewer than 3 columns",
+        );
         return;
     }
 
@@ -220,7 +222,7 @@ fn test_odbc_arrow_route_with_raw_conn() {
     let _guard = lock_odbc_env();
 
     let (Some(conn), Some(query)) = (odbc_conn(), odbc_query()) else {
-        eprintln!("CONNECTORX_SKIP: skipping ODBC integration test: ODBC_CONN and ODBC_TEST_QUERY are not set");
+        test_db::skip("skipping ODBC integration test: ODBC_CONN and ODBC_TEST_QUERY are not set");
         return;
     };
 
@@ -245,7 +247,7 @@ fn test_odbc_get_arrow_route() {
     let _guard = lock_odbc_env();
 
     let (Some(conn), Some(query)) = (odbc_url(), odbc_query()) else {
-        eprintln!("CONNECTORX_SKIP: skipping ODBC get_arrow test: ODBC_URL and ODBC_TEST_QUERY are not set");
+        test_db::skip("skipping ODBC get_arrow test: ODBC_URL and ODBC_TEST_QUERY are not set");
         return;
     };
 
@@ -273,8 +275,8 @@ fn test_odbc_testcontainer_get_arrow_runs_pre_execution_queries() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC pre-execution get_arrow test: CONNECTORX_ODBC_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping ODBC pre-execution get_arrow test: CONNECTORX_ODBC_TESTCONTAINER is not set",
         );
         return;
     }
@@ -308,8 +310,8 @@ fn test_odbc_partition_query() {
     let _guard = lock_odbc_env();
 
     let (Some(conn), Some((query, column))) = (odbc_url(), odbc_partition_query()) else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC partition test: ODBC_URL, ODBC_PARTITION_QUERY, and ODBC_PARTITION_COLUMN are not set"
+        test_db::skip(
+            "skipping ODBC partition test: ODBC_URL, ODBC_PARTITION_QUERY, and ODBC_PARTITION_COLUMN are not set"
         );
         return;
     };
@@ -326,24 +328,31 @@ fn test_odbc_testcontainer_edge_types() {
     let _guard = lock_odbc_env();
 
     if !use_postgres_testcontainer() {
-        eprintln!("CONNECTORX_SKIP: skipping ODBC edge type test: CONNECTORX_ODBC_TESTCONTAINER is not set");
+        test_db::skip("skipping ODBC edge type test: CONNECTORX_ODBC_TESTCONTAINER is not set");
         return;
     }
 
     let conn = test_db::postgres_odbc_url();
-    let source_conn = parse_source(&conn, None).unwrap();
-    let destination = get_arrow(
-        &source_conn,
-        None,
-        &[CXQuery::naked(
-            "select amount, created_at, event_time, payload, wide_text, nullable_text, long_text \
-             from cx_odbc_edge order by id",
-        )],
-        None,
-    )
-    .unwrap();
-
+    let queries = [CXQuery::naked(
+        "select amount, created_at, event_time, payload, wide_text, nullable_text, long_text \
+         from cx_odbc_edge order by id",
+    )];
+    // psqlODBC 18 may report a 2 GiB maximum for BYTEA. Bounded mode must
+    // reject that row before binding. Explicit piecewise mode must read it.
+    let bounded = parse_source(&conn, None).unwrap();
+    let piecewise = parse_source(&format!("{conn}&lob_strategy=piecewise"), None).unwrap();
+    let destination = get_arrow(&piecewise, None, &queries, None).unwrap();
     let mut batches = destination.arrow().unwrap();
+    match get_arrow(&bounded, None, &queries, None) {
+        Ok(result) => assert_eq!(result.arrow().unwrap(), batches),
+        Err(error) => {
+            let message = error.to_string();
+            assert!(message.contains("payload") && message.contains("67108864-byte batch limit"));
+        }
+    }
+    let mut stream = new_record_batch_iter(&piecewise, None, &queries, 2, None).unwrap();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), batches[0]);
+    assert!(stream.next_batch().is_none());
     assert_eq!(batches.len(), 1);
     let batch = batches.pop().unwrap();
     assert_eq!(batch.num_rows(), 2);
@@ -380,7 +389,8 @@ fn test_odbc_testcontainer_edge_types() {
         .as_any()
         .downcast_ref::<Time64MicrosecondArray>()
         .unwrap();
-    assert_eq!(event_time.value(0), (13 * 3600 + 14 * 60 + 15) * 1_000_000);
+    assert_eq!(event_time.value(0), 47_655_123_456);
+    assert_eq!(event_time.value(1), 1_000_001);
 
     let payload = batch
         .column(3)
@@ -432,7 +442,9 @@ fn test_odbc_testcontainer_uses_metadata_for_long_text_buffer() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!("CONNECTORX_SKIP: skipping ODBC per-column buffer test: CONNECTORX_ODBC_TESTCONTAINER is not set");
+        test_db::skip(
+            "skipping ODBC per-column buffer test: CONNECTORX_ODBC_TESTCONTAINER is not set",
+        );
         return;
     }
 
@@ -484,8 +496,8 @@ fn test_odbc_testcontainer_streaming_uses_metadata_for_long_text_buffer() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC streaming per-column buffer test: CONNECTORX_ODBC_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping ODBC streaming per-column buffer test: CONNECTORX_ODBC_TESTCONTAINER is not set"
         );
         return;
     }
@@ -508,9 +520,9 @@ fn test_odbc_testcontainer_streaming_uses_metadata_for_long_text_buffer() {
     let long_text = batch
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
-    assert_eq!(long_text.value(0).len(), 64);
+    assert_eq!(long_text.value(0), "x".repeat(64));
 }
 
 #[test]
@@ -518,8 +530,8 @@ fn test_odbc_testcontainer_arrow_stream_route() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC arrow_stream route test: CONNECTORX_ODBC_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping ODBC arrow_stream route test: CONNECTORX_ODBC_TESTCONTAINER is not set",
         );
         return;
     }
@@ -529,14 +541,14 @@ fn test_odbc_testcontainer_arrow_stream_route() {
     let queries = [CXQuery::naked(
         "select id, name from cx_odbc_test order by id",
     )];
-    let mut iter = new_record_batch_iter(&source_conn, None, &queries, 1, None);
+    let mut iter = new_record_batch_iter(&source_conn, None, &queries, 1, None).unwrap();
     let (schema_batch, names) = iter.get_schema();
     assert_eq!(schema_batch.num_columns(), 2);
     assert_eq!(names, &["id".to_string(), "name".to_string()]);
 
     iter.prepare();
     let mut rows = Vec::new();
-    while let Some(batch) = iter.next_batch() {
+    while let Some(batch) = iter.next_batch().transpose().unwrap() {
         assert!(batch.num_rows() <= 1);
         for row in 0..batch.num_rows() {
             rows.push((
@@ -560,8 +572,8 @@ fn test_odbc_testcontainer_piecewise_lob_arrow_table() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC piecewise LOB table test: CONNECTORX_ODBC_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping ODBC piecewise LOB table test: CONNECTORX_ODBC_TESTCONTAINER is not set",
         );
         return;
     }
@@ -608,8 +620,8 @@ fn test_odbc_testcontainer_piecewise_lob_arrow_stream() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC piecewise LOB stream test: CONNECTORX_ODBC_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping ODBC piecewise LOB stream test: CONNECTORX_ODBC_TESTCONTAINER is not set",
         );
         return;
     }
@@ -622,11 +634,11 @@ fn test_odbc_testcontainer_piecewise_lob_arrow_stream() {
     let queries = [CXQuery::naked(
         "select long_text, payload from cx_odbc_lob order by id",
     )];
-    let mut iter = new_record_batch_iter_result(&source_conn, None, &queries, 1, None).unwrap();
+    let mut iter = new_record_batch_iter(&source_conn, None, &queries, 1, None).unwrap();
 
     let mut seen_rows = 0;
     iter.prepare();
-    while let Some(batch) = iter.next_batch_result().unwrap() {
+    while let Some(batch) = iter.next_batch().transpose().unwrap() {
         assert!(batch.num_rows() <= 1);
         if seen_rows == 0 {
             let long_text = batch
@@ -656,8 +668,8 @@ fn test_odbc_testcontainer_arrow_stream_runs_pre_execution_queries() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_postgres_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping ODBC pre-execution arrow_stream test: CONNECTORX_ODBC_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping ODBC pre-execution arrow_stream test: CONNECTORX_ODBC_TESTCONTAINER is not set"
         );
         return;
     }
@@ -668,7 +680,7 @@ fn test_odbc_testcontainer_arrow_stream_runs_pre_execution_queries() {
     let queries = [CXQuery::naked(
         "select id, name from cx_pre_execution_marker order by id",
     )];
-    let mut iter = new_record_batch_iter_result(
+    let mut iter = new_record_batch_iter(
         &source_conn,
         None,
         &queries,
@@ -683,7 +695,7 @@ fn test_odbc_testcontainer_arrow_stream_runs_pre_execution_queries() {
 
     iter.prepare();
     let mut rows = Vec::new();
-    while let Some(batch) = iter.next_batch_result().unwrap() {
+    while let Some(batch) = iter.next_batch().transpose().unwrap() {
         assert!(batch.num_rows() <= 1);
         for row in 0..batch.num_rows() {
             rows.push((
@@ -694,4 +706,196 @@ fn test_odbc_testcontainer_arrow_stream_runs_pre_execution_queries() {
     }
 
     assert_eq!(rows, vec![("7".to_string(), "session".to_string())]);
+}
+
+#[test]
+fn missing_driver_fails_before_first_batch() {
+    let conn = parse_source(
+        "odbc:///?driver=ConnectorX-Nonexistent-Fixture-Driver",
+        None,
+    )
+    .unwrap();
+    assert!(new_record_batch_iter(&conn, None, &[], 1, None).is_err());
+    let queries = [CXQuery::naked("SELECT 1".to_owned())];
+    assert!(get_arrow(&conn, None, &queries, None).is_err());
+    assert!(new_record_batch_iter(&conn, None, &queries, 1, None).is_err());
+}
+
+#[test]
+fn test_odbc_wide_decimal_table_and_stream() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("wide decimal needs the seeded postgres fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::postgres_odbc_url(), None).unwrap();
+    let queries=[CXQuery::naked("select cast(99999999999999999999999999999999999999 as decimal(38,0)) as amount, TIME '03:04:05.123456' as clock_value")];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (38, 0));
+    assert!(!amount.is_null(0));
+    assert_eq!(amount.value(0), 99999999999999999999999999999999999999_i128);
+    let clock = table[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Time64MicrosecondArray>()
+        .unwrap();
+    assert_eq!(clock.value(0), 11_045_123_456);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
+}
+
+#[test]
+fn test_odbc_live_stream_error_and_timeout_recovery() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("stream recovery needs the PostgreSQL fixture");
+        return;
+    }
+    let url = format!(
+        "{}&query_timeout_secs=1&max_connections=1",
+        test_db::postgres_odbc_url()
+    );
+    let conn = parse_source(&url, None).unwrap();
+    let good = CXQuery::naked("select 1 as id");
+    let broken = CXQuery::naked("select id from missing_fixture");
+    let mut reader = new_record_batch_iter(&conn, None, &[good.clone(), broken], 1, None).unwrap();
+    reader.prepare();
+    loop {
+        match reader.next_batch() {
+            Some(Ok(_)) => continue,
+            Some(Err(error)) => {
+                assert!(error.to_string().contains("worker failed"));
+                break;
+            }
+            None => panic!("producer failure appeared as EOF"),
+        }
+    }
+    assert!(reader.next_batch().is_none());
+    let start = std::time::Instant::now();
+    let slow = [CXQuery::naked("select 1 as id from pg_sleep(8)")];
+    assert!(new_record_batch_iter(&conn, None, &slow, 1, None).is_err());
+    assert!((0.7..5.0).contains(&start.elapsed().as_secs_f64()));
+    let mut reader = new_record_batch_iter(&conn, None, &[good], 1, None).unwrap();
+    assert_eq!(reader.next_batch().unwrap().unwrap().num_rows(), 1);
+}
+
+#[test]
+fn test_odbc_piecewise_large_rows_use_separate_batches() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("LOB budget regression needs the PostgreSQL fixture");
+        return;
+    }
+    let conn = parse_source(
+        &format!("{}&lob_strategy=piecewise", test_db::postgres_odbc_url()),
+        None,
+    )
+    .unwrap();
+    let queries = [CXQuery::naked(
+        "select n, decode(repeat('ab', n*1048576), 'hex') as payload from (values (20),(50)) t(n) order by n",
+    )];
+    let batches = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(batches.len(), 2);
+    let mut reader = new_record_batch_iter(&conn, None, &queries, 2, None).unwrap();
+    for (expected, batch) in [20, 50].into_iter().zip(batches) {
+        assert_eq!(batch.num_rows(), 1);
+        let data = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(data.len(), expected * 1048576);
+        assert!(data.iter().all(|b| *b == 0xab));
+        assert_eq!(reader.next_batch().unwrap().unwrap(), batch);
+    }
+    assert!(reader.next_batch().is_none());
+    let huge = [CXQuery::naked(
+        "select decode(repeat('ab', 65*1048576), 'hex') as payload",
+    )];
+    assert!(get_arrow(&conn, None, &huge, None).is_err());
+    let mut reader = new_record_batch_iter(&conn, None, &huge, 2, None).unwrap();
+    assert!(reader.next_batch().unwrap().is_err());
+}
+
+#[test]
+fn test_odbc_partition_specific_widths() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("partition widths need PostgreSQL");
+        return;
+    }
+    let conn = parse_source(&test_db::postgres_odbc_url(), None).unwrap();
+    let queries = [
+        CXQuery::naked("select cast('a' as varchar(1)) as x"),
+        CXQuery::naked("select cast('abcdefghijklmnop' as varchar(16)) as x"),
+    ];
+    let check = |batches: Vec<arrow::record_batch::RecordBatch>| {
+        let mut values = batches
+            .iter()
+            .map(|b| {
+                assert_eq!(b.num_rows(), 1);
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .unwrap()
+                    .value(0)
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, ["a", "abcdefghijklmnop"]);
+    };
+    check(
+        get_arrow(&conn, None, &queries, None)
+            .unwrap()
+            .arrow()
+            .unwrap(),
+    );
+    let mut reader = new_record_batch_iter(&conn, None, &queries, 2, None).unwrap();
+    check(
+        std::iter::from_fn(|| reader.next_batch())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn test_odbc_unread_stream_does_not_block_another() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("stream isolation needs PostgreSQL");
+        return;
+    }
+    let url = test_db::postgres_odbc_url();
+    let conn = parse_source(&url, None).unwrap();
+    let queries = vec![CXQuery::naked("select generate_series(1, 1000) as x"); 2];
+    let mut unread = new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    unread.prepare();
+    assert_eq!(unread.next_batch().unwrap().unwrap().num_rows(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let conn = parse_source(&url, None).unwrap();
+        let queries = vec![CXQuery::naked("select 1 as x"); 2];
+        let mut reader = new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+        reader.prepare();
+        let count = std::iter::from_fn(|| reader.next_batch())
+            .map(|batch| batch.unwrap().num_rows())
+            .sum::<usize>();
+        tx.send(count).unwrap();
+    });
+    let observed = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(unread);
+    other.join().unwrap();
+    assert_eq!(observed.unwrap(), 2);
 }

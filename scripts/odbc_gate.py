@@ -1,0 +1,114 @@
+"""Run one isolated Rust suite. Keep unsanitized driver output off CI logs."""
+import os
+import re
+import subprocess
+import sys
+
+SUMMARY = re.compile(
+    r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+    r"(\d+) measured; (\d+) filtered out"
+)
+
+
+def vendor_metrics(output, backend):
+    pattern = (rf"^CX_VENDOR {re.escape(backend)} sessions=8 rss_kib=[0-9]+ "
+               r"drop_ms=[0-9]+ worker_ms=[0-9]+ timeout_ms=[0-9]+$")
+    matches = re.findall(pattern, output, re.M)
+    if len(matches) != 1:
+        raise SystemExit("Missing or ambiguous vendor probe result")
+    return matches[0]
+
+
+def run(target, features, minimum, live, selected=()):
+    command = ["cargo", "test", "--locked", "-p", "connectorx", "--no-default-features",
+               "--features", features, "--test", target, "--", "--nocapture", "--test-threads=1"]
+    if selected:
+        command.extend(["--exact", *selected])
+    env = os.environ.copy()
+    if target != "test_odbc_route_compare" or not live:
+        env.pop("CONNECTORX_VENDOR_PYTHON", None)
+    result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace")
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    matches = SUMMARY.findall(output)
+    counts = tuple(map(int, matches[0])) if len(matches) == 1 else (0,) * 5
+    passed, failed, ignored, measured, filtered = counts
+    skipped = result.stdout.count("CONNECTORX_SKIP:")
+    line = (f"- {target} ({features}) expected >= {minimum}, passed {max(0, passed - skipped)}, "
+            f"failed {failed}, ignored {ignored}, skipped {skipped}, filtered {filtered}")
+    print(line)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
+            print(line, file=out)
+    if result.returncode or failed or ignored or measured or (filtered and not selected) or passed < minimum or (live and skipped):
+        for name in re.findall(r"^\s*(test_[a-z0-9_]+)\s*$", output, re.M):
+            print("Failed test", name)
+        for path in re.findall(r"panicked at ((?:connectorx/)?(?:tests|src)/[a-z0-9_/]+\.rs:\d+:\d+)", output):
+            print("Assertion site", path)
+        for state in re.findall(r"Observer SQLSTATE [A-Z0-9]{5}", output):
+            print(state)
+        for precision in set(re.findall(r"unsupported temporal precision (-?[0-9]+)", output)):
+            print("Unsupported timestamp/time digits", precision)
+        for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
+            print(code)
+        for line in re.findall(r"Vendor probe failed at line (\d+)", output):
+            print("Vendor probe line", line)
+        for line in re.findall(r"ASE fixture batch ending at line (\d+) failed", output):
+            print("ASE fixture line", line)
+        for tag in ("SQLGetData", "unsupported", "timeout", "truncated", "precision",
+                    "invalid", "NoTotal", "HYT00", "HY000", "22003", "22001"):
+            if any(tag in line for line in output.splitlines() if "Err" in line):
+                print("Diagnostic category", tag)
+        raise SystemExit("ODBC coverage incomplete")
+    if target == "test_odbc_route_compare" and live and os.environ.get("CONNECTORX_VENDOR_PYTHON"):
+        metrics = vendor_metrics(output, "db2" if "src_db2" in features else "sybase")
+        print(metrics)
+        if "GITHUB_STEP_SUMMARY" in os.environ:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
+                print(metrics, file=out)
+
+
+if __name__ == "__main__":
+    backend, mode = sys.argv[1:]
+    floors = {"odbc": 26, "db2": 22, "sybase": 29}
+    if (backend, mode) == ("combined", "offline"):
+        features = "src_odbc src_db2 src_sybase dst_arrow fptr"
+        for name, floor in floors.items():
+            run("test_" + name, features, floor, False)
+        run("test_odbc_route_compare", features, 4, False)
+        raise SystemExit(0)
+    minimum = floors[backend]
+    live = mode == "live"
+    if mode == "configured":
+        # Only request operations for which a connection is explicitly supplied.
+        raw = "ODBC_CONN" if backend == "odbc" else backend.upper() + "_ODBC_CONN"
+        if not os.environ.get("ODBC_EXPECTED_ROWS"):
+            os.environ.pop("ODBC_EXPECTED_ROWS", None)
+        selected = []
+        if os.environ.get(raw):
+            selected.append("test_odbc_arrow_route_with_raw_conn" if backend == "odbc"
+                            else f"test_{backend}_arrow_basic_types")
+        if os.environ.get(backend.upper() + "_URL"):
+            selected.append(f"test_{backend}_get_arrow_route")
+        if not selected:
+            raise SystemExit("No configured fixture")
+        os.environ["CONNECTORX_FAIL_ON_SKIP"] = "1"
+        run("test_" + backend, f"src_{backend} dst_arrow fptr", len(selected), True, selected)
+        raise SystemExit(0)
+    if mode not in ("live", "offline"):
+        raise SystemExit("expected live, configured or offline")
+    features = f"src_{backend} dst_arrow fptr"
+    if live:
+        if backend != "odbc" and (os.environ.get(backend.upper() + "_URL")
+                                  or os.environ.get(backend.upper() + "_ODBC_CONN")):
+            raise SystemExit("Seeded qualification must create its own disposable fixture")
+        os.environ[f"CONNECTORX_{backend.upper()}_TESTCONTAINER"] = "1"
+        os.environ["CONNECTORX_FAIL_ON_SKIP"] = "1"
+        if backend != "odbc":
+            features += " src_odbc"
+    if backend == "sybase" and not live:
+        # The Unicode parity case needs both src_sybase and src_odbc.
+        minimum -= 1
+    run("test_" + backend, features, minimum, live)
+    if live and backend != "odbc":
+        run("test_odbc_route_compare", features, 2, True)

@@ -5,19 +5,22 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
-      - name: Install Python
-        uses: actions/setup-python@v5
+      - name: Intall Python
+        uses: actions/setup-python@v6
         with:
           python-version: 3.12
 
@@ -25,37 +28,17 @@ jobs:
         run: |
           pip install -r docs/requirements.txt
           sudo apt-get update
-          sudo apt-get install -y libkrb5-dev libclang-dev
+          sudo apt-get install -y unixodbc-dev libkrb5-dev libclang-dev
 
       - name: Build the book
         run: |
           jupyter-book build docs
 
       - name: Build Rust Docs
-        run: cargo doc --no-deps --features all
+        run: cargo doc --locked --no-deps --features all
 
       - name: Move the rust doc into jupyter book
         run: mv target/doc ./docs/_build/html/rust-docs
 
       - name: Add .nojekyll
         run: touch ./docs/_build/html/.nojekyll
-
-      - name: Deploy Docs 🚀
-        if: github.repository == 'sfu-db/connector-x'
-        uses: JamesIves/github-pages-deploy-action@v4.8.0
-        with:
-          branch: gh-pages # The branch the action should deploy to.
-          folder: ./docs/_build/html # The folder the action should deploy.
-          clean-exclude: dev
-  
-  contrib-readme:
-    if: github.repository == 'sfu-db/connector-x'
-    runs-on: ubuntu-latest
-    name: A job to automate contrib in readme
-    steps:
-        - name: Contribute List
-          uses: akhilmhdh/contributors-readme-action@v2.3.11
-          with:
-              image_size: 66
-          env:
-              GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

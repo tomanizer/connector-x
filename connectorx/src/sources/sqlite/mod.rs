@@ -4,6 +4,7 @@ mod errors;
 mod typesystem;
 
 pub use self::errors::SQLiteSourceError;
+use crate::utils::OwningHandle;
 use crate::{
     data_order::DataOrder,
     errors::ConnectorXError,
@@ -16,7 +17,6 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use fallible_streaming_iterator::FallibleStreamingIterator;
 use fehler::{throw, throws};
 use log::debug;
-use owning_ref::OwningHandle;
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Row, Rows, Statement};
@@ -25,6 +25,7 @@ use std::convert::TryFrom;
 pub use typesystem::SQLiteTypeSystem;
 use urlencoding::decode;
 
+/// Source that reads from a SQLite database file.
 pub struct SQLiteSource {
     pool: Pool<SqliteConnectionManager>,
     origin_query: Option<String>,
@@ -34,6 +35,7 @@ pub struct SQLiteSource {
 }
 
 impl SQLiteSource {
+    /// Create a source with a pool of up to `nconn` connections.
     #[throws(SQLiteSourceError)]
     pub fn new(conn: &str, nconn: usize) -> Self {
         let decoded_conn = decode(conn)?.into_owned();
@@ -81,40 +83,55 @@ where
     fn fetch_metadata(&mut self) {
         assert!(!self.queries.is_empty());
         let conn = self.pool.get()?;
-        let mut names = vec![];
-        let mut types = vec![];
-        let mut num_empty = 0;
 
-        // assuming all the partition queries yield same schema
+        // Use prepare + stmt.columns() to get schema without executing the query.
+        // This gives us column names and decl_type from the DDL, which is sufficient
+        // for most cases and avoids running the query at all (issue #768).
+        let stmt = conn.prepare(self.queries[0].as_str())?;
+        let columns = stmt.columns();
+
+        let mut names: Vec<String> = Vec::with_capacity(columns.len());
+        let mut types: Vec<Option<SQLiteTypeSystem>> = Vec::with_capacity(columns.len());
+
+        for col in &columns {
+            names.push(col.name().to_string());
+            let decl_type = col.decl_type();
+            match SQLiteTypeSystem::try_from((decl_type, rusqlite::types::Type::Null)) {
+                Ok(t) => types.push(Some(t)),
+                Err(_) => types.push(None),
+            }
+        }
+
+        // If all types were resolved from decl_type, we're done
+        if !types.contains(&None) {
+            self.names = names;
+            self.schema = types.into_iter().map(|t| t.unwrap()).collect();
+            return;
+        }
+
+        // Some columns lack decl_type (computed expressions, aggregates, etc.).
+        // Fall back to executing with LIMIT 1 to infer types from actual values.
+        drop(columns);
+        drop(stmt);
+
+        let mut num_empty = 0;
         for (i, query) in self.queries.iter().enumerate() {
             let l1query = limit1_query(query, &SQLiteDialect {})?;
 
-            let is_sucess = conn.query_row(l1query.as_str(), [], |row| {
+            let is_success = conn.query_row(l1query.as_str(), [], |row| {
                 for (j, col) in row.as_ref().columns().iter().enumerate() {
-                    if j >= names.len() {
-                        names.push(col.name().to_string());
-                    }
-                    if j >= types.len() {
-                        let vr = row.get_ref(j)?;
-                        match SQLiteTypeSystem::try_from((col.decl_type(), vr.data_type())) {
-                            Ok(t) => types.push(Some(t)),
-                            Err(_) => {
-                                types.push(None);
-                            }
-                        }
-                    } else if types[j].is_none() {
-                        // We didn't get the type in the previous round
+                    if types[j].is_none() {
                         let vr = row.get_ref(j)?;
                         if let Ok(t) = SQLiteTypeSystem::try_from((col.decl_type(), vr.data_type()))
                         {
-                            types[j] = Some(t)
+                            types[j] = Some(t);
                         }
                     }
                 }
                 Ok(())
             });
 
-            match is_sucess {
+            match is_success {
                 Ok(()) => {
                     if !types.contains(&None) {
                         self.names = names;
@@ -130,10 +147,9 @@ where
                 }
                 Err(e) => {
                     if let rusqlite::Error::QueryReturnedNoRows = e {
-                        num_empty += 1; // make sure when all partition results are empty, do not throw error
+                        num_empty += 1;
                     }
                     if i == self.queries.len() - 1 && num_empty < self.queries.len() {
-                        // tried the last query but still get an error
                         debug!("cannot get metadata for '{}': {}", query, e);
                         throw!(e)
                     }
@@ -141,16 +157,13 @@ where
             }
         }
 
-        // tried all queries but all get empty result set
-        let stmt = conn.prepare(self.queries[0].as_str())?;
-
-        self.names = stmt
-            .column_names()
+        // All partitions returned empty results - use decl_type where available,
+        // fall back to Text for columns without type info
+        self.names = names;
+        self.schema = types
             .into_iter()
-            .map(|s| s.to_string())
+            .map(|t| t.unwrap_or(SQLiteTypeSystem::Text(false)))
             .collect();
-        // set all columns as string (align with pandas)
-        self.schema = vec![SQLiteTypeSystem::Text(false); self.names.len()];
     }
 
     #[throws(SQLiteSourceError)]
@@ -189,6 +202,7 @@ where
     }
 }
 
+/// One partition of a [`SQLiteSource`].
 pub struct SQLiteSourcePartition {
     conn: PooledConnection<SqliteConnectionManager>,
     query: CXQuery<String>,
@@ -198,6 +212,7 @@ pub struct SQLiteSourcePartition {
 }
 
 impl SQLiteSourcePartition {
+    /// Create a partition that runs `query` on `conn`.
     pub fn new(
         conn: PooledConnection<SqliteConnectionManager>,
         query: &CXQuery<String>,
@@ -243,8 +258,9 @@ impl SourcePartition for SQLiteSourcePartition {
 
 unsafe impl<'a> Send for SQLiteSourcePartitionParser<'a> {}
 
+/// Row parser for a SQLite partition.
 pub struct SQLiteSourcePartitionParser<'a> {
-    rows: OwningHandle<Box<Statement<'a>>, DummyBox<Rows<'a>>>,
+    rows: OwningHandle<Statement<'a>, DummyBox<Rows<'a>>>,
     ncols: usize,
     current_col: usize,
     current_consumed: bool,
@@ -252,6 +268,7 @@ pub struct SQLiteSourcePartitionParser<'a> {
 }
 
 impl<'a> SQLiteSourcePartitionParser<'a> {
+    /// Prepare and run `query` on `conn`.
     #[throws(SQLiteSourceError)]
     pub fn new(
         conn: &'a PooledConnection<SqliteConnectionManager>,
@@ -263,7 +280,7 @@ impl<'a> SQLiteSourcePartitionParser<'a> {
         // Safety: DummyBox borrows the on-heap stmt, which is owned by the OwningHandle.
         // No matter how we move the owning handle (thus the Box<Statment>), the Statement
         // keeps its address static on the heap, thus the borrow of MyRows keeps valid.
-        let rows: OwningHandle<Box<Statement<'a>>, DummyBox<Rows<'a>>> =
+        let rows: OwningHandle<Statement<'a>, DummyBox<Rows<'a>>> =
             OwningHandle::new_with_fn(Box::new(stmt), |stmt: *const Statement<'a>| unsafe {
                 DummyBox((*(stmt as *mut Statement<'_>)).query([]).unwrap())
             });
@@ -355,3 +372,6 @@ impl_produce!(
     NaiveDateTime,
     Vec<u8>,
 );
+
+#[cfg(all(test, feature = "dst_arrow"))]
+mod tests;

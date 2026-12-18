@@ -250,7 +250,9 @@ where
                         start = end;
                     } else {
                         unsafe {
-                            let n = Py::from_borrowed_ptr(py, pyo3::ffi::Py_None());
+                            let n = Bound::from_borrowed_ptr(py, pyo3::ffi::Py_None())
+                                .cast_into_unchecked::<pyo3::types::PyList>()
+                                .unbind();
                             *self.data.add(self.row_idx[i]) = PyList(n);
                         }
                     }
@@ -258,9 +260,9 @@ where
                 Ok(())
             })?;
 
-            self.buffer.truncate(0);
-            self.lengths.truncate(0);
-            self.row_idx.truncate(0);
+            self.buffer.clear();
+            self.lengths.clear();
+            self.row_idx.clear();
         }
     }
 
