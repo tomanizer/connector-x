@@ -40,6 +40,10 @@ jobs:
           cargo fmt --manifest-path connectorx-python/Cargo.toml -- --check
           cargo check --locked -p connectorx --no-default-features --features "src_sqlite dst_arrow fptr"
           cargo test --locked -p connectorx --features "src_sqlite dst_arrow" --lib
+      - name: Native PostgreSQL and MySQL session setup
+        if: matrix.target == 'pinned'
+        run: |
+          cargo test --locked -p connectorx --no-default-features --features "src_mysql src_postgres dst_arrow fptr" --test test_session_setup -- --test-threads=1
       - if: matrix.target == 'stable'
         run: |
           cargo +stable check --locked --features dst_polars
