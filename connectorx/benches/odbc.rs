@@ -12,7 +12,7 @@ mod test_db;
 
 #[cfg(all(feature = "src_odbc", feature = "dst_arrow"))]
 use connectorx::{
-    get_arrow::{get_arrow, new_record_batch_iter_result},
+    get_arrow::{get_arrow, new_record_batch_iter},
     prelude::parse_source,
     sql::CXQuery,
 };
@@ -145,7 +145,7 @@ fn run_arrow_stream(
     queries: &[CXQuery<String>],
     batch_size: usize,
 ) {
-    let mut iter = new_record_batch_iter_result(
+    let mut iter = new_record_batch_iter(
         black_box(source_conn),
         None,
         black_box(queries),
@@ -160,7 +160,7 @@ fn run_arrow_stream(
     let mut batches = 0usize;
     let mut rows = 0usize;
     loop {
-        match iter.next_batch_result() {
+        match iter.next_batch().transpose() {
             Ok(Some(batch)) => {
                 batches += 1;
                 rows += batch.num_rows();

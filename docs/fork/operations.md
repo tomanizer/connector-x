@@ -19,6 +19,25 @@ registration differs from the October audit. The import workflow exercises
 a selected index package. A successful manager probe proves handle
 allocation only. None of these certifies fork wheels.
 
+## Staging checks
+
+See [the M1 record](m1.md) for test floors, permissions and rollback.
+The required staging job includes the locked compiler, stable, both Cargo
+workspaces, advisory checks, individual and combined connector features,
+psqlODBC tests and installed wheel consumers. Inspect the separate Db2
+and ASE workflow for actual runs on the candidate commit before promotion.
+Each vendor suite also exercises the generic route. Never count a disabled
+job or an offline skip as a successful driver check.
+
+For M1, check that the fork PR heads are trusted and isolated before setting
+`CONNECTORX_VENDOR_FIXTURES_APPROVED=true`. Limit the window to authorised
+runs. The jobs use read-only repository access, pinned server images,
+a local wheel and synthetic rows. No production connection or repository
+secret is needed. Review the numeric Python probe line and both Rust
+summaries for each vendor. Restore the variable to unset after the
+integration checks. A changed commit needs fresh approvals as applicable
+and a repeat of the full checks before merge.
+
 ## Evidence required for promotion
 
 Use [AGENTS.md](https://github.com/tomanizer/connector-x/blob/main/AGENTS.md) for local commands and
@@ -37,10 +56,13 @@ Use [AGENTS.md](https://github.com/tomanizer/connector-x/blob/main/AGENTS.md) fo
   [#123](https://github.com/tomanizer/connector-x/issues/123).
 - Test public Python URLs, pre-execution, Arrow, stream, pandas and Polars
   against the built extension. Check supported CPython and dependency
-  combinations on each claimed OS. The current metadata allows Python
+  combinations on each claimed OS. The M0 metadata allows Python
   3.10+, Poetry requires 3.11–3.14, and two legacy release jobs pin
   maturin 0.14.15 despite the 1.x build requirement. Use 3.11–3.14 for
   candidate development and qualify each version before distribution.
+  Pinned upstream moved development to uv and requires Python 3.11 or
+  newer for development. The fork keeps the M0 Python 3.10 runtime floor
+  with a separate wheel check. The disabled M0 release matrix is historical. Keep it disabled.
 
 ## Build and control an internal wheel
 
@@ -62,6 +84,7 @@ contributor writes during sync too.
 2. From the root, build locally without any publishing credentials.
 
    ```sh
+   # For Intel macOS set MACOSX_DEPLOYMENT_TARGET per docs/install.md first.
    cd connectorx-python
    maturin build --locked --release -i python --out target/wheels
    python -m pip hash target/wheels/*.whl

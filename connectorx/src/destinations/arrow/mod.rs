@@ -1,8 +1,16 @@
 //! Destination implementation for Arrow and Polars.
 
+// Compile the shared sources here so each destination keeps its own types and errors.
+#[allow(clippy::duplicate_mod)]
+#[path = "../arrow_common/arrow_assoc.rs"]
 mod arrow_assoc;
 mod errors;
+#[allow(clippy::duplicate_mod)]
+#[path = "../arrow_common/funcs.rs"]
 mod funcs;
+/// Mapping between ConnectorX types and Arrow column types.
+#[allow(clippy::duplicate_mod)]
+#[path = "../arrow_common/typesystem.rs"]
 pub mod typesystem;
 
 pub use self::errors::{ArrowDestinationError, Result};
@@ -12,14 +20,10 @@ use crate::constants::RECORD_BATCH_SIZE;
 use crate::data_order::DataOrder;
 use crate::typesystem::{Realize, TypeAssoc, TypeSystem};
 use anyhow::anyhow;
-use arrow::{
-    array::Decimal128Builder,
-    datatypes::{DataType as ArrowDataType, Field, Schema},
-    record_batch::RecordBatch,
-};
+use arrow::{datatypes::Schema, record_batch::RecordBatch};
 use arrow_assoc::ArrowAssoc;
 use fehler::{throw, throws};
-use funcs::{FFinishBuilder, FNewBuilder, FNewField};
+use funcs::{new_builder, new_field, FFinishBuilder};
 use itertools::Itertools;
 use std::{
     any::Any,
@@ -29,36 +33,17 @@ use std::{
 #[cfg(feature = "dst_polars")]
 use {
     arrow::ffi::to_ffi,
-    polars::prelude::{concat, DataFrame, IntoLazy, PlSmallStr, Series, UnionArgs},
+    polars::prelude::{concat, Column, DataFrame, IntoLazy, PlSmallStr, Series, UnionArgs},
     polars_arrow::ffi::{import_array_from_c, import_field_from_c},
-    std::iter::FromIterator,
     std::mem::transmute,
 };
+
+const DATETIME_OUT_OF_RANGE: &str = "out of range DateTime!";
 
 type Builder = Box<dyn Any + Send>;
 type Builders = Vec<Builder>;
 
-fn new_field(dt: ArrowTypeSystem, header: &str) -> Result<Field> {
-    match dt {
-        ArrowTypeSystem::Decimal128(nullable, precision, scale) => Ok(Field::new(
-            header,
-            ArrowDataType::Decimal128(precision, scale),
-            nullable,
-        )),
-        _ => Ok(Realize::<FNewField>::realize(dt)?(header)),
-    }
-}
-
-fn new_builder(dt: ArrowTypeSystem, nrows: usize) -> Result<Builder> {
-    match dt {
-        ArrowTypeSystem::Decimal128(_, precision, scale) => Ok(Box::new(
-            Decimal128Builder::with_capacity(nrows)
-                .with_data_type(ArrowDataType::Decimal128(precision, scale)),
-        ) as Builder),
-        _ => Ok(Realize::<FNewBuilder>::realize(dt)?(nrows)),
-    }
-}
-
+/// Destination that collects the result into Arrow record batches held in memory.
 pub struct ArrowDestination {
     schema: Vec<ArrowTypeSystem>,
     names: Vec<String>,
@@ -80,10 +65,12 @@ impl Default for ArrowDestination {
 }
 
 impl ArrowDestination {
+    /// Create an empty destination with the default batch size ([`RECORD_BATCH_SIZE`]).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Create an empty destination that writes batches of at most `batch_size` rows.
     pub fn new_with_batch_size(batch_size: usize) -> Self {
         ArrowDestination {
             schema: vec![],
@@ -152,6 +139,7 @@ impl Destination for ArrowDestination {
 }
 
 impl ArrowDestination {
+    /// Consume the destination and return all record batches. Fails if a partition writer is still alive.
     #[throws(ArrowDestinationError)]
     pub fn arrow(self) -> Vec<RecordBatch> {
         let lock = Arc::try_unwrap(self.data).map_err(|_| anyhow!("Partitions are not freed"))?;
@@ -159,6 +147,7 @@ impl ArrowDestination {
             .map_err(|e| anyhow!("mutex poisoned {}", e))?
     }
 
+    /// Consume the destination and convert all record batches into a Polars `DataFrame`.
     #[cfg(feature = "dst_polars")]
     #[throws(ArrowDestinationError)]
     pub fn polars(self) -> DataFrame {
@@ -199,14 +188,14 @@ impl ArrowDestination {
                 }?;
 
                 // Create Polars series from arrow column
-                columns.push(Series::from_arrow(
+                columns.push(Column::from(Series::from_arrow(
                     PlSmallStr::from(chunk.schema().field(i).name()),
                     data,
-                )?);
+                )?));
             }
 
             // Create DataFrame from the columns
-            lf_vec.push(DataFrame::from_iter(columns).lazy());
+            lf_vec.push(DataFrame::new(chunk.num_rows(), columns)?.lazy());
         }
 
         // Concat the chunks
@@ -214,6 +203,7 @@ impl ArrowDestination {
         concat(lf_vec, union_args)?.collect()?
     }
 
+    /// Pop one record batch, or `None` when no batch is left.
     #[throws(ArrowDestinationError)]
     pub fn record_batch(&mut self) -> Option<RecordBatch> {
         let mut guard = self
@@ -223,42 +213,23 @@ impl ArrowDestination {
         (*guard).pop()
     }
 
+    /// Return an empty record batch with the result schema.
     pub fn empty_batch(&self) -> RecordBatch {
         RecordBatch::new_empty(self.arrow_schema.clone())
     }
 
-    #[throws(ArrowDestinationError)]
-    pub(crate) fn push_record_batch(&self, batch: RecordBatch) {
-        let mut guard = self
-            .data
-            .lock()
-            .map_err(|e| anyhow!("mutex poisoned {}", e))?;
-        guard.push(batch);
-    }
-
+    /// Arrow schema of the result.
     pub fn arrow_schema(&self) -> Arc<Schema> {
         self.arrow_schema.clone()
     }
 
-    /// Used by ODBC-backed fast paths (ODBC, DB2, Sybase) to inject a pre-built Arrow
-    /// schema that carries the exact decimal precision/scale from the source driver,
-    /// bypassing the default [`ArrowAssoc`] schema construction.
-    pub fn allocate_with_schema(
-        &mut self,
-        names: Vec<String>,
-        schema: Vec<ArrowTypeSystem>,
-        arrow_schema: Arc<Schema>,
-    ) {
-        self.names = names;
-        self.schema = schema;
-        self.arrow_schema = arrow_schema;
-    }
-
+    /// Column names of the result.
     pub fn names(&self) -> &[String] {
         self.names.as_slice()
     }
 }
 
+/// Writer for one partition of an [`ArrowDestination`].
 pub struct ArrowPartitionWriter {
     schema: Vec<ArrowTypeSystem>,
     builders: Option<Builders>,
@@ -388,12 +359,83 @@ where
     }
 }
 
+// The arrow and arrowstream versions of this module share one API, so they
+// share their tests: both include the same file.
 #[cfg(test)]
-mod tests {
+#[allow(clippy::duplicate_mod)]
+#[path = "../destination_tests.rs"]
+mod tests;
+
+impl ArrowDestination {
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn push_record_batch(&self, batch: RecordBatch) {
+        let mut guard = self
+            .data
+            .lock()
+            .map_err(|e| anyhow!("mutex poisoned {}", e))?;
+        guard.push(batch);
+    }
+
+    // The Python table export gets its schema from the first batch.
+    #[cfg(any(
+        feature = "src_odbc",
+        feature = "src_sybase",
+        feature = "src_db2",
+        test
+    ))]
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn finish_odbc_batches(&self) {
+        let mut batches = self
+            .data
+            .lock()
+            .map_err(|_| anyhow!("ODBC destination lock poisoned"))?;
+        if batches.is_empty() {
+            batches.push(self.empty_batch());
+        }
+    }
+
+    /// Used by ODBC-backed fast paths (ODBC, DB2, Sybase) to inject a pre-built Arrow
+    /// schema that carries the exact decimal precision/scale from the source driver,
+    /// bypassing the default [`ArrowAssoc`] schema construction.
+    pub fn allocate_with_schema(
+        &mut self,
+        names: Vec<String>,
+        schema: Vec<ArrowTypeSystem>,
+        arrow_schema: Arc<Schema>,
+    ) {
+        self.names = names;
+        self.schema = schema;
+        self.arrow_schema = arrow_schema;
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
     use super::*;
     use crate::destinations::DestinationPartition;
     use arrow::array::{Array, Decimal128Array};
+    use arrow::datatypes::DataType as ArrowDataType;
     use rust_decimal::Decimal;
+
+    #[test]
+    fn empty_odbc_result_has_one_typed_batch() {
+        let mut destination = ArrowDestination::new();
+        destination
+            .allocate(
+                0,
+                &["amount"],
+                &[ArrowTypeSystem::Decimal128(true, 31, 6)],
+                DataOrder::RowMajor,
+            )
+            .unwrap();
+        let schema = destination.arrow_schema();
+        destination.finish_odbc_batches().unwrap();
+        destination.finish_odbc_batches().unwrap();
+        let batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), schema);
+        assert_eq!(batches[0].num_rows(), 0);
+    }
 
     #[test]
     fn decimal128_uses_schema_precision_and_scale() {

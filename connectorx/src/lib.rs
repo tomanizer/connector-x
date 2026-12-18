@@ -1,4 +1,14 @@
 #![allow(clippy::upper_case_acronyms)]
+#![warn(missing_docs)]
+// The crate docs link to items behind source and destination features. They
+// resolve with `--features all`, which is what CI and docs.rs build, so only
+// check them there.
+#![cfg_attr(not(feature = "all"), allow(rustdoc::broken_intra_doc_links))]
+// The Trino and BigQuery client errors (232 and 176 bytes) are held by value in
+// the source error enums and propagate into `ConnectorXOutError`. Boxing them
+// would change public error types; the error path is cold, so the larger
+// `Result` is not worth an API break.
+#![allow(clippy::result_large_err)]
 
 //! # ConnectorX
 //!
@@ -49,7 +59,7 @@
 //! ```
 //! ## How does ConnectorX download the data?
 //!
-//! Upon receiving the query, e.g. SELECT * FROM lineitem, ConnectorX will first issue a LIMIT 1 query SELECT * FROM lineitem LIMIT 1 to get the schema of the result set.
+//! Upon receiving the query, e.g. SELECT * FROM lineitem, ConnectorX will first issue a LIMIT 0 query SELECT * FROM lineitem LIMIT 0 to get the schema of the result set.
 //!
 //! Then, if partition_on is specified, ConnectorX will issue `SELECT MIN($partition_on), MAX($partition_on) FROM (SELECT * FROM lineitem)` to know the range of the partition column.
 //! After that, the original query is split into partitions based on the min/max information, e.g. `SELECT * FROM (SELECT * FROM lineitem) WHERE $partition_on > 0 AND $partition_on < 10000`.
@@ -139,36 +149,54 @@
 //!
 //! # Feature gates
 //! By default, ConnectorX does not enable any sources / destinations to keep the dependencies minimal.
-//! Instead, we provide following features for you to opt-in: `src_sqlite`, `src_postgres`, `src_mysql`, `src_mssql`, `src_db2`, `src_odbc`, `src_oracle`, `dst_arrow`, `dst_polars`.
+//! Instead, we provide following features for you to opt-in: `src_sqlite`, `src_postgres`, `src_mysql`, `src_mssql`, `src_db2`, `src_sybase`, `src_odbc`, `src_oracle`, `dst_arrow`, `dst_polars`.
 //! For example, if you'd like to load data from Postgres to Arrow, you can enable `src_postgres` and `dst_arrow` in `Cargo.toml`.
 //! This will enable [`sources::postgres`], [`destinations::arrow`] and [`transports::PostgresArrowTransport`].
 
 pub mod typesystem;
 #[macro_use]
 mod macros;
+/// Streaming iterator over Arrow record batches.
 #[cfg(feature = "dst_arrow")]
 pub mod arrow_batch_iter;
+/// Crate-wide constants and defaults.
 pub mod constants;
 pub mod data_order;
 pub mod destinations;
 mod dispatcher;
+/// Error types.
 pub mod errors;
+/// Execution of federated queries across several databases.
 #[cfg(feature = "fed_exec")]
 pub mod fed_dispatcher;
+/// Rewriting of federated queries into per-database plans.
 #[cfg(feature = "federation")]
 pub mod fed_rewriter;
+/// Load query results into Arrow in one call.
 #[cfg(feature = "dst_arrow")]
 pub mod get_arrow;
+/// Splitting a query into range partitions on a numeric column.
 pub mod partition;
+/// Parsing of connection strings into a source type and URL.
 pub mod source_router;
 pub mod sources;
 #[doc(hidden)]
 pub mod sql;
+#[cfg(any(feature = "src_odbc", feature = "src_db2", feature = "src_sybase"))]
+pub mod sql_odbc;
 pub mod transports;
 #[doc(hidden)]
 pub mod utils;
 
+/// Common imports for using ConnectorX.
 pub mod prelude {
+    #[cfg(feature = "src_db2")]
+    pub use crate::sources::db2::Db2Source;
+    #[cfg(feature = "src_odbc")]
+    pub use crate::sources::odbc::OdbcSource;
+    #[cfg(feature = "src_sybase")]
+    pub use crate::sources::sybase::SybaseSource;
+
     #[cfg(feature = "dst_arrow")]
     pub use crate::arrow_batch_iter::{set_global_num_thread, RecordBatchIterator};
     pub use crate::data_order::{coordinate, DataOrder};
@@ -186,7 +214,7 @@ pub mod prelude {
     #[cfg(feature = "federation")]
     pub use crate::fed_rewriter::{rewrite_sql, FederatedDataSourceInfo, Plan};
     #[cfg(feature = "dst_arrow")]
-    pub use crate::get_arrow::{get_arrow, new_record_batch_iter, new_record_batch_iter_result};
+    pub use crate::get_arrow::{get_arrow, new_record_batch_iter};
     pub use crate::source_router::*;
     #[cfg(feature = "src_bigquery")]
     pub use crate::sources::bigquery::BigQuerySource;
@@ -194,28 +222,25 @@ pub mod prelude {
     pub use crate::sources::clickhouse::ClickHouseSource;
     #[cfg(feature = "src_csv")]
     pub use crate::sources::csv::CSVSource;
-    #[cfg(feature = "src_db2")]
-    pub use crate::sources::db2::Db2Source;
     #[cfg(feature = "src_dummy")]
     pub use crate::sources::dummy::DummySource;
-    #[cfg(feature = "src_mssql")]
+    #[cfg(feature = "src_mssql_common")]
     pub use crate::sources::mssql::MsSQLSource;
     #[cfg(feature = "src_mysql")]
     pub use crate::sources::mysql::MySQLSource;
-    #[cfg(feature = "src_odbc")]
-    pub use crate::sources::odbc::OdbcSource;
     #[cfg(feature = "src_oracle")]
     pub use crate::sources::oracle::OracleSource;
     #[cfg(feature = "src_postgres")]
     pub use crate::sources::postgres::PostgresSource;
     #[cfg(feature = "src_sqlite")]
     pub use crate::sources::sqlite::SQLiteSource;
-    #[cfg(feature = "src_sybase")]
-    pub use crate::sources::sybase::SybaseSource;
     #[cfg(feature = "src_trino")]
     pub use crate::sources::trino::TrinoSource;
     pub use crate::sources::{PartitionParser, Produce, Source, SourcePartition};
     pub use crate::sql::CXQuery;
+    // Every transport needs a source feature and `dst_arrow`, so with only one
+    // of the two enabled there is nothing to re-export.
+    #[allow(unused_imports)]
     pub use crate::transports::*;
     pub use crate::typesystem::{
         ParameterizedFunc, ParameterizedOn, Realize, Transport, TypeAssoc, TypeConversion,

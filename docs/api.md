@@ -33,11 +33,13 @@ connectorx.read_sql(
 - `pre_execution_query: Optional[Union[str, List[str]]]`: SQL query or list of SQL queries executed before the main query. Can be used to set runtime configurations using `SET` statements. Supported for PostgreSQL and MySQL dispatcher routes, and for generic ODBC, Sybase, and Db2 when using the Arrow-backed Python paths.
 - `**kwargs`: Additional backend options. For `return_type="arrow_stream"`, pass `batch_size: int` to set the maximum number of rows in each streamed batch. When omitted, `batch_size` defaults to `10000`.
 
-Generic ODBC, Sybase, and IBM Db2 use the Rust Arrow route. The default `return_type="pandas"` path reads a complete Arrow table first and then converts it to pandas in Python with `table.to_pandas(date_as_object=False, split_blocks=False)`, so both pandas and pyarrow must be installed for that path. Use `return_type="arrow"` when you want the `pyarrow.Table` directly, `return_type="polars"` for a Polars DataFrame, or `return_type="modin"`/`return_type="dask"` when you want ConnectorX to wrap the pandas result. Use `return_type="arrow_stream"` explicitly when you want a `pyarrow.RecordBatchReader`; ConnectorX does not implicitly convert an open stream to pandas.
+Generic ODBC, Sybase, and IBM Db2 use the Rust Arrow route. The default `return_type="pandas"` path reads a complete Arrow table first and then converts it to pandas in Python with `table.to_pandas` and nullable pandas integer types for each integer width containing NULLs, so both pandas and pyarrow must be installed for that path. Use `return_type="arrow"` when you want the `pyarrow.Table` directly, `return_type="polars"` for a Polars DataFrame, or `return_type="modin"`/`return_type="dask"` when you want ConnectorX to wrap the pandas result. Use `return_type="arrow_stream"` explicitly when you want a `pyarrow.RecordBatchReader`; ConnectorX does not implicitly convert an open stream to pandas.
+
+On M1 staging an empty ODBC table retains its column types and names. Decimal128 uses the reported precision and scale. Only zero digits may be discarded during rescaling. The legacy row parser can reject exact values outside its smaller decimal range. See the [staging limits](fork/m1.md) before selecting a batch size. After partial consumption close the reader and release all references. Cancellation takes effect between driver calls. Configure login and query timeouts for your driver.
 
 The lower-level row-wise pandas extension path is not supported for generic ODBC, Sybase, or IBM Db2. Use the public `connectorx.read_sql` wrapper so these sources stay on the direct Arrow path.
 
-For generic ODBC, Sybase, and Db2 Arrow-backed routes, `pre_execution_query` is executed on every ODBC connection ConnectorX opens for the read: once before metadata discovery and once before each partition query fetch. Use explicit `partition_range` values if the partition-range discovery query itself depends on session-local objects created by pre-execution SQL.
+For generic ODBC, Sybase, and Db2 Arrow-backed routes, `pre_execution_query` is executed on every ODBC connection ConnectorX opens for the read: once before metadata discovery and once before each partition query fetch. Automatic partition-range discovery also runs the pre-execution queries on its connection. Use explicit bounds to avoid this query.
 
 ## `ConnectionUrl`
 
@@ -81,6 +83,24 @@ conn = "Driver={SQLite3};Database=/tmp/example.db;"
 df = cx.read_sql(conn, "select * from example")
 table = cx.read_sql(conn, "select * from example", return_type="arrow")
 ```
+
+## Errors
+- Errors raised while reading the data, such as a failed connection, an invalid query or a value that cannot be converted, are raised as `RuntimeError` for every `return_type`. Invalid arguments are raised as `ValueError` before any query is sent.
+- With `return_type="arrow_stream"`, an error that happens after the stream has started is raised when the next batch is taken from the reader, not by `read_sql`. Batches received before the error stay valid, and the reader ends after the error.
+
+  ```python
+  import connectorx as cx
+
+  reader = cx.read_sql(mysql_url, "SELECT * FROM events", return_type="arrow_stream")
+  try:
+      for batch in reader:
+          process(batch)
+  except RuntimeError as e:
+      ...  # the batches processed so far are complete
+  ```
+
+- A value that the database accepts but the result type cannot represent raises an error instead of being converted silently. For example, MySQL accepts the zero date `'0000-00-00'`, which has no Arrow or pandas equivalent. Convert such values in SQL, e.g. `NULLIF(col, '0000-00-00')` or `CAST(col AS CHAR)`.
+- A `pyo3_runtime.PanicException` is a bug in ConnectorX. Please report it on [GitHub](https://github.com/sfu-db/connector-x/issues) with the query and the column types.
 
 ## Examples
 - Read a DataFrame from a SQL using a single thread

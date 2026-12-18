@@ -94,6 +94,117 @@ impl_produce_unimplemented!(
 
 );
 
+/// Wrap queries containing range or tsvector columns to cast those columns
+/// to `::text`. For example:
+///   SELECT * FROM orders WHERE id < 2
+/// becomes:
+///   SELECT "id", "period"::text, "name" FROM (SELECT * FROM orders WHERE id < 2) AS _cx_sub
+///
+/// This makes binary and cursor protocols work without type-specific FromSql
+/// implementations, and preserves the text representation for CSV and simple.
+fn maybe_rewrite_text_query(
+    query: &CXQuery<String>,
+    names: &[String],
+    schema: &[PostgresTypeSystem],
+) -> CXQuery<String> {
+    let text_mask: Vec<bool> = schema
+        .iter()
+        .map(|ts| {
+            matches!(
+                ts,
+                PostgresTypeSystem::Range(_) | PostgresTypeSystem::TsVector(_)
+            )
+        })
+        .collect();
+
+    if !text_mask.iter().any(|&cast| cast) {
+        return query.clone();
+    }
+
+    let cols: String = names
+        .iter()
+        .zip(text_mask.iter())
+        .map(|(name, cast_to_text)| {
+            let quoted = quote_ident(name);
+            if *cast_to_text {
+                format!("{}::text", quoted)
+            } else {
+                quoted
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let rewritten = format!("SELECT {} FROM ({}) AS _cx_sub", cols, query.as_str());
+    CXQuery::Wrapped(rewritten)
+}
+
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('\"', "\"\""))
+}
+
+#[cfg(test)]
+mod text_rewrite_tests {
+    use super::{maybe_rewrite_text_query, quote_ident, PostgresTypeSystem};
+    use crate::sql::CXQuery;
+
+    #[test]
+    fn quote_ident_escapes_embedded_quotes() {
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn rewrite_escapes_column_names_and_casts_only_ranges() {
+        let q = CXQuery::Naked("SELECT 1".to_string());
+        let names = vec!["plain".to_string(), "a\"b".to_string()];
+        let schema = vec![
+            PostgresTypeSystem::Int4(true),
+            PostgresTypeSystem::Range(true),
+        ];
+        let rewritten = maybe_rewrite_text_query(&q, &names, &schema);
+        assert_eq!(
+            rewritten.as_str(),
+            "SELECT \"plain\", \"a\"\"b\"::text FROM (SELECT 1) AS _cx_sub"
+        );
+    }
+
+    #[test]
+    fn rewrite_casts_tsvector_and_ranges() {
+        let q = CXQuery::Wrapped("SELECT * FROM documents WHERE id < 2".to_string());
+        let names = vec!["id".to_string(), "a\"b".to_string(), "period".to_string()];
+        for nullable in [false, true] {
+            let schema = vec![
+                PostgresTypeSystem::Int4(false),
+                PostgresTypeSystem::TsVector(nullable),
+                PostgresTypeSystem::Range(nullable),
+            ];
+            assert_eq!(
+                maybe_rewrite_text_query(&q, &names, &schema).as_str(),
+                "SELECT \"id\", \"a\"\"b\"::text, \"period\"::text FROM (SELECT * FROM documents WHERE id < 2) AS _cx_sub"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_leaves_other_types_unchanged() {
+        for q in [
+            CXQuery::Naked("SELECT 'hello' AS text".to_string()),
+            CXQuery::Wrapped("SELECT 'hello' AS text".to_string()),
+        ] {
+            let rewritten = maybe_rewrite_text_query(
+                &q,
+                &["text".to_string()],
+                &[PostgresTypeSystem::Text(true)],
+            );
+            assert_eq!(rewritten.as_str(), q.as_str());
+            assert_eq!(
+                std::mem::discriminant(&rewritten),
+                std::mem::discriminant(&q)
+            );
+        }
+    }
+}
+
 // take a row and unwrap the interior field from column 0
 fn convert_row<'b, R: TryFrom<usize> + postgres::types::FromSql<'b> + Clone>(row: &'b Row) -> R {
     let nrows: Option<R> = row.get(0);
@@ -122,6 +233,7 @@ where
     }
 }
 
+/// Source that reads from Postgres. `P` selects the protocol, `C` the TLS connector.
 pub struct PostgresSource<P, C>
 where
     C: MakeTlsConnect<Socket> + Clone + 'static + Sync + Send,
@@ -139,6 +251,27 @@ where
     _protocol: PhantomData<P>,
 }
 
+/// Takes a connection from the pool and runs the pre-execution queries on it.
+#[throws(PostgresSourceError)]
+fn pooled_conn<C>(
+    pool: &Pool<PgManager<C>>,
+    pre_execution_queries: &Option<Vec<String>>,
+) -> PgConn<C>
+where
+    C: MakeTlsConnect<Socket> + Clone + 'static + Sync + Send,
+    C::TlsConnect: Send,
+    C::Stream: Send,
+    <C::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
+    let mut conn = pool.get()?;
+    if let Some(pre_queries) = pre_execution_queries {
+        for pre_query in pre_queries {
+            conn.query(pre_query, &[])?;
+        }
+    }
+    conn
+}
+
 impl<P, C> PostgresSource<P, C>
 where
     C: MakeTlsConnect<Socket> + Clone + 'static + Sync + Send,
@@ -146,6 +279,7 @@ where
     C::Stream: Send,
     <C::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
+    /// Create a source with a pool of up to `nconn` connections.
     #[throws(PostgresSourceError)]
     pub fn new(config: Config, tls: C, nconn: usize) -> Self {
         let manager = PostgresConnectionManager::new(config, tls);
@@ -202,7 +336,7 @@ where
     fn fetch_metadata(&mut self) {
         assert!(!self.queries.is_empty());
 
-        let mut conn = self.pool.get()?;
+        let mut conn = pooled_conn(&self.pool, &self.pre_execution_queries)?;
         let first_query = &self.queries[0];
 
         let stmt = conn.prepare(first_query.as_str())?;
@@ -228,7 +362,7 @@ where
         match &self.origin_query {
             Some(q) => {
                 let cxq = CXQuery::Naked(q.clone());
-                let mut conn = self.pool.get()?;
+                let mut conn = pooled_conn(&self.pool, &self.pre_execution_queries)?;
                 let nrows = get_total_rows(&mut conn, &cxq)?;
                 Some(nrows)
             }
@@ -248,17 +382,12 @@ where
     fn partition(self) -> Vec<Self::Partition> {
         let mut ret = vec![];
         for query in self.queries {
-            let mut conn = self.pool.get()?;
-
-            if let Some(pre_queries) = &self.pre_execution_queries {
-                for pre_query in pre_queries {
-                    conn.query(pre_query, &[])?;
-                }
-            }
+            let conn = pooled_conn(&self.pool, &self.pre_execution_queries)?;
+            let rewritten = maybe_rewrite_text_query(&query, &self.names, &self.schema);
 
             ret.push(PostgresSourcePartition::<P, C>::new(
                 conn,
-                &query,
+                &rewritten,
                 &self.schema,
                 &self.pg_schema,
             ));
@@ -267,6 +396,7 @@ where
     }
 }
 
+/// One partition of a [`PostgresSource`].
 pub struct PostgresSourcePartition<P, C>
 where
     C: MakeTlsConnect<Socket> + Clone + 'static + Sync + Send,
@@ -290,6 +420,7 @@ where
     C::Stream: Send,
     <C::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
+    /// Create a partition that runs `query` on `conn`.
     pub fn new(
         conn: PgConn<C>,
         query: &CXQuery<String>,
@@ -411,6 +542,7 @@ where
         self.ncols
     }
 }
+/// Parser for `COPY ... TO STDOUT (FORMAT binary)` output.
 pub struct PostgresBinarySourcePartitionParser<'a> {
     iter: BinaryCopyOutIter<'a>,
     rowbuf: Vec<BinaryCopyOutRow>,
@@ -421,6 +553,7 @@ pub struct PostgresBinarySourcePartitionParser<'a> {
 }
 
 impl<'a> PostgresBinarySourcePartitionParser<'a> {
+    /// Wrap a binary copy stream.
     pub fn new(iter: BinaryCopyOutIter<'a>, schema: &[PostgresTypeSystem]) -> Self {
         Self {
             iter,
@@ -656,6 +789,7 @@ impl Produce<'_, Option<HashMap<String, Option<String>>>>
     }
 }
 
+/// Parser for `COPY ... TO STDOUT (FORMAT csv)` output.
 pub struct PostgresCSVSourceParser<'a> {
     iter: StringRecordsIntoIter<CopyOutReader<'a>>,
     rowbuf: Vec<StringRecord>,
@@ -666,6 +800,7 @@ pub struct PostgresCSVSourceParser<'a> {
 }
 
 impl<'a> PostgresCSVSourceParser<'a> {
+    /// Wrap a CSV copy stream.
     pub fn new(
         iter: StringRecordsIntoIter<CopyOutReader<'a>>,
         schema: &[PostgresTypeSystem],
@@ -1144,6 +1279,7 @@ impl<'r> Produce<'r, Option<Value>> for PostgresCSVSourceParser<'_> {
     }
 }
 
+/// Parser for rows fetched through a cursor.
 pub struct PostgresRawSourceParser<'a> {
     iter: RowIter<'a>,
     rowbuf: Vec<Row>,
@@ -1154,6 +1290,7 @@ pub struct PostgresRawSourceParser<'a> {
 }
 
 impl<'a> PostgresRawSourceParser<'a> {
+    /// Wrap a row iterator.
     pub fn new(iter: RowIter<'a>, schema: &[PostgresTypeSystem]) -> Self {
         Self {
             iter,
@@ -1396,6 +1533,7 @@ where
     }
 }
 
+/// Parser for rows returned by the simple query protocol.
 pub struct PostgresSimpleSourceParser {
     rows: Vec<SimpleQueryMessage>,
     ncols: usize,
@@ -1403,6 +1541,7 @@ pub struct PostgresSimpleSourceParser {
     current_row: usize,
 }
 impl PostgresSimpleSourceParser {
+    /// Wrap the messages returned by a simple query.
     pub fn new(rows: Vec<SimpleQueryMessage>, schema: &[PostgresTypeSystem]) -> Self {
         Self {
             rows,

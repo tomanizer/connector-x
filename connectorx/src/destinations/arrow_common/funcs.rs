@@ -72,3 +72,27 @@ where
         imp::<T>
     }
 }
+
+use super::{ArrowTypeSystem, Result as DestinationResult};
+use crate::typesystem::Realize;
+use arrow::{array::Decimal128Builder, datatypes::DataType as ArrowDataType};
+pub(super) fn new_field(dt: ArrowTypeSystem, header: &str) -> DestinationResult<Field> {
+    match dt {
+        ArrowTypeSystem::Decimal128(nullable, precision, scale) => Ok(Field::new(
+            header,
+            ArrowDataType::Decimal128(precision, scale),
+            nullable,
+        )),
+        _ => Ok(Realize::<FNewField>::realize(dt)?(header)),
+    }
+}
+
+pub(super) fn new_builder(dt: ArrowTypeSystem, nrows: usize) -> DestinationResult<Builder> {
+    match dt {
+        ArrowTypeSystem::Decimal128(_, precision, scale) => Ok(Box::new(
+            Decimal128Builder::with_capacity(nrows)
+                .with_data_type(ArrowDataType::Decimal128(precision, scale)),
+        ) as Builder),
+        _ => Ok(Realize::<FNewBuilder>::realize(dt)?(nrows)),
+    }
+}

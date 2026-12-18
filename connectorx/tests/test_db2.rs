@@ -15,10 +15,12 @@ use connectorx::{
     partition::{partition, PartitionQuery},
     prelude::*,
     sources::db2::{db2_conn_string, Db2Options, Db2Source},
-    sql::{count_query, get_partition_range_query, single_col_partition_query, CXQuery},
+    sql::CXQuery,
+    sql_odbc::{
+        count_query, get_partition_range_query, single_col_partition_query, OdbcSqlDialect,
+    },
     transports::Db2ArrowTransport,
 };
-use sqlparser::dialect::GenericDialect;
 
 mod test_db;
 
@@ -98,7 +100,7 @@ fn test_db2_arrow_basic_types() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 integration test: DB2_ODBC_CONN is not set");
+        test_db::skip("skipping Db2 integration test: DB2_ODBC_CONN is not set");
         return;
     };
 
@@ -110,7 +112,7 @@ fn test_db2_arrow_basic_types() {
         Dispatcher::<_, _, Db2ArrowTransport>::new(source, &mut destination, &queries, None);
     dispatcher.run().unwrap();
 
-    verify_arrow_results(destination.arrow().unwrap());
+    verify_arrow_results::<i32>(destination.arrow().unwrap());
 }
 
 #[test]
@@ -118,7 +120,7 @@ fn test_db2_arrow_decimal_timestamp() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 integration test: DB2_ODBC_CONN is not set");
+        test_db::skip("skipping Db2 integration test: DB2_ODBC_CONN is not set");
         return;
     };
 
@@ -168,7 +170,7 @@ fn test_db2_arrow_binary_time_and_nullable_values() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 integration test: DB2_ODBC_CONN is not set");
+        test_db::skip("skipping Db2 integration test: DB2_ODBC_CONN is not set");
         return;
     };
 
@@ -220,7 +222,7 @@ fn test_db2_arrow_primitive_type_matrix() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 integration test: DB2_ODBC_CONN is not set");
+        test_db::skip("skipping Db2 integration test: DB2_ODBC_CONN is not set");
         return;
     };
 
@@ -292,7 +294,7 @@ fn test_db2_arrow_date_decimal_and_text_variants() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_odbc_conn() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 integration test: DB2_ODBC_CONN is not set");
+        test_db::skip("skipping Db2 integration test: DB2_ODBC_CONN is not set");
         return;
     };
 
@@ -361,14 +363,14 @@ fn test_db2_arrow_date_decimal_and_text_variants() {
     let char_v = rb
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(char_v.value(0).trim_end(), "xy");
 
     let text_v = rb
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(text_v.value(0), "long text value");
 }
@@ -378,9 +380,7 @@ fn test_db2_testcontainer_vendor_type_fallback_opt_in() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_db2_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 vendor type test: CONNECTORX_DB2_TESTCONTAINER is not set"
-        );
+        test_db::skip("skipping Db2 vendor type test: CONNECTORX_DB2_TESTCONTAINER is not set");
         return;
     }
 
@@ -417,19 +417,19 @@ fn test_db2_testcontainer_vendor_type_fallback_opt_in() {
     let decfloat_v = rb
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(decfloat_v.value(0).contains("123.5"));
     let xml_v = rb
         .column(1)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(xml_v.value(0).contains("<root>alpha</root>"));
     let graphic_v = rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert_eq!(graphic_v.value(0).trim_end(), "wide");
 }
@@ -439,9 +439,7 @@ fn test_db2_testcontainer_type_edge_supported_fast_path() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_db2_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 type edge test: CONNECTORX_DB2_TESTCONTAINER is not set"
-        );
+        test_db::skip("skipping Db2 type edge test: CONNECTORX_DB2_TESTCONTAINER is not set");
         return;
     }
 
@@ -548,8 +546,8 @@ fn test_db2_testcontainer_known_vendor_types_are_supported_by_default() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_db2_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 known vendor type test: CONNECTORX_DB2_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Db2 known vendor type test: CONNECTORX_DB2_TESTCONTAINER is not set",
         );
         return;
     }
@@ -587,8 +585,8 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_db2_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 DECFLOAT fallback test: CONNECTORX_DB2_TESTCONTAINER is not set"
+        test_db::skip(
+            "skipping Db2 DECFLOAT fallback test: CONNECTORX_DB2_TESTCONTAINER is not set",
         );
         return;
     }
@@ -623,7 +621,7 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     for index in 0..2 {
         assert_eq!(
             rb.schema().field(index).data_type(),
-            &arrow::datatypes::DataType::LargeUtf8
+            &arrow::datatypes::DataType::Utf8
         );
         assert_eq!(rb.column(index).null_count(), 1);
     }
@@ -631,7 +629,7 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     let decfloat16 = rb
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(decfloat16.value(0).contains("123.5"));
     assert!(decfloat16.is_null(1));
@@ -639,7 +637,7 @@ fn test_db2_testcontainer_decfloat_fallback_preserves_strings() {
     let decfloat34 = rb
         .column(1)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::StringArray>()
         .unwrap();
     assert!(decfloat34.value(0).contains("9876543210.123456"));
     assert!(decfloat34.is_null(1));
@@ -650,7 +648,7 @@ fn test_db2_get_arrow_route() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 get_arrow test: DB2_URL is not set");
+        test_db::skip("skipping Db2 get_arrow test: DB2_URL is not set");
         return;
     };
 
@@ -663,7 +661,7 @@ fn test_db2_get_arrow_route() {
         result[0].schema().field(2).data_type(),
         &arrow::datatypes::DataType::LargeUtf8
     );
-    verify_arrow_results(result);
+    verify_arrow_results::<i64>(result);
 }
 
 #[test]
@@ -671,7 +669,7 @@ fn test_db2_pre_execution_query_failure_is_reported() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 pre-execution failure test: DB2_URL is not set");
+        test_db::skip("skipping Db2 pre-execution failure test: DB2_URL is not set");
         return;
     };
 
@@ -692,7 +690,7 @@ fn test_db2_partition_query() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 partition test: DB2_URL is not set");
+        test_db::skip("skipping Db2 partition test: DB2_URL is not set");
         return;
     };
 
@@ -718,31 +716,30 @@ fn test_db2_partition_query() {
 fn test_db2_query_wrapping_sql_shapes() {
     let query = db2_partition_edge_query();
 
-    let count_sql = count_query(&query, &GenericDialect {}).unwrap().to_string();
+    let count_sql = count_query(&query, &OdbcSqlDialect::Db2)
+        .unwrap()
+        .to_string();
     assert!(count_sql.contains("SELECT count(*) FROM ("));
     assert!(count_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
     assert!(count_sql.contains("\"TradeId\""));
     assert!(count_sql.contains("\"select\""));
     assert!(count_sql.contains("date('2026-05-08')"));
     assert!(count_sql.contains("timestamp('2026-05-08 00:00:00')"));
-    assert!(count_sql.contains("ORDER BY TRADE_ID"));
-    assert!(count_sql.contains("FETCH FIRST 4 ROWS ONLY"));
+    assert!(count_sql.contains(query.as_str()));
 
     let range_sql =
-        get_partition_range_query(query.as_str(), "TRADE_ID", &GenericDialect {}).unwrap();
+        get_partition_range_query(query.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap();
     assert!(range_sql.contains("SELECT min(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(range_sql.contains("max(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(range_sql.contains("FROM ("));
     assert!(range_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
-    assert!(range_sql.contains("ORDER BY TRADE_ID"));
-    assert!(range_sql.contains("FETCH FIRST 4 ROWS ONLY"));
+    assert!(range_sql.contains(query.as_str()));
 
     let part_sql =
-        single_col_partition_query(query.as_str(), "TRADE_ID", 1, 3, &GenericDialect {}).unwrap();
+        single_col_partition_query(query.as_str(), "TRADE_ID", 1, 3, &OdbcSqlDialect::Db2).unwrap();
     assert!(part_sql.contains("SELECT * FROM ("));
     assert!(part_sql.contains("RISK_SCHEMA.RISK_RESULTS"));
-    assert!(part_sql.contains("ORDER BY TRADE_ID"));
-    assert!(part_sql.contains("FETCH FIRST 4 ROWS ONLY"));
+    assert!(part_sql.contains(query.as_str()));
     assert!(part_sql.contains("1 <= CXTMPTAB_PART.TRADE_ID"));
     assert!(part_sql.contains("CXTMPTAB_PART.TRADE_ID < 3"));
 
@@ -752,21 +749,26 @@ fn test_db2_query_wrapping_sql_shapes() {
          order by TRADE_ID \
          offset 1 rows",
     );
-    let offset_part_sql =
-        single_col_partition_query(offset_query.as_str(), "TRADE_ID", 1, 3, &GenericDialect {})
-            .unwrap();
-    assert!(offset_part_sql.contains("ORDER BY TRADE_ID"));
-    assert!(offset_part_sql.contains("OFFSET 1 ROWS"));
+    let offset_part_sql = single_col_partition_query(
+        offset_query.as_str(),
+        "TRADE_ID",
+        1,
+        3,
+        &OdbcSqlDialect::Db2,
+    )
+    .unwrap();
+    assert!(offset_part_sql.contains(offset_query.as_str()));
+    assert!(offset_part_sql.contains("offset 1 rows"));
 
     let cte = db2_cte_partition_edge_query();
-    let cte_count = count_query(&cte, &GenericDialect {}).unwrap().to_string();
-    assert!(cte_count.contains("WITH q AS"));
+    let cte_count = count_query(&cte, &OdbcSqlDialect::Db2).unwrap().to_string();
+    assert!(cte_count.contains("with q as"));
     assert!(cte_count.contains("SELECT count(*) FROM ("));
     assert!(cte_count.contains("RISK_SCHEMA.RISK_RESULTS"));
 
     let cte_range =
-        get_partition_range_query(cte.as_str(), "TRADE_ID", &GenericDialect {}).unwrap();
-    assert!(cte_range.contains("WITH q AS"));
+        get_partition_range_query(cte.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap();
+    assert!(cte_range.contains("with q as"));
     assert!(cte_range.contains("SELECT min(CXTMPTAB_RANGE.TRADE_ID)"));
     assert!(cte_range.contains("FROM ("));
 }
@@ -776,55 +778,66 @@ fn test_db2_testcontainer_query_wrapping_count_range_and_partition() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_db2_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 query wrapping test: CONNECTORX_DB2_TESTCONTAINER is not set"
-        );
+        test_db::skip("skipping Db2 query wrapping test: CONNECTORX_DB2_TESTCONTAINER is not set");
         return;
     }
 
     let conn = test_db::db2_odbc_url();
     let source_conn = parse_source(&conn, None).unwrap();
-    let query = db2_partition_edge_query();
-
-    let count = count_query(&query, &GenericDialect {}).unwrap();
-    let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
-    assert_single_i64(destination.arrow().unwrap(), 4);
-
-    let range = CXQuery::naked(
-        get_partition_range_query(query.as_str(), "TRADE_ID", &GenericDialect {}).unwrap(),
-    );
-    let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
-    let mut batches = destination.arrow().unwrap();
-    assert_eq!(batches.len(), 1);
-    let rb = batches.pop().unwrap();
-    assert_eq!(rb.num_rows(), 1);
-    assert_eq!(rb.num_columns(), 2);
-    assert_eq!(
-        rb.column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
+    for suffix in [
+        "",
+        " WITH UR",
+        " FOR READ ONLY",
+        " FOR FETCH ONLY",
+        " OPTIMIZE FOR 4 ROWS WITH CS",
+    ] {
+        let query = CXQuery::naked(format!("{}{suffix}", db2_partition_edge_query().as_str()));
+        let original = get_arrow(&source_conn, None, &[query.clone()], None)
             .unwrap()
-            .value(0),
-        1
-    );
-    assert_eq!(
-        rb.column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        4
-    );
+            .arrow()
+            .unwrap();
+        assert_partition_trade_ids(&original);
 
-    let part = PartitionQuery::new(query.as_str(), "TRADE_ID", None, None, 2);
-    let queries = partition(&part, &source_conn).unwrap();
-    assert_eq!(queries.len(), 2);
+        let count = count_query(&query, &OdbcSqlDialect::Db2).unwrap();
+        let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
+        assert_single_i64(destination.arrow().unwrap(), 4);
 
-    let destination = get_arrow(&source_conn, Some(query.to_string()), &queries, None).unwrap();
-    let batches = destination.arrow().unwrap();
-    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-    assert_eq!(rows, 4);
-    assert_partition_trade_ids(&batches);
+        let range = CXQuery::naked(
+            get_partition_range_query(query.as_str(), "TRADE_ID", &OdbcSqlDialect::Db2).unwrap(),
+        );
+        let destination = get_arrow(&source_conn, None, &[range], None).unwrap();
+        let mut batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        let rb = batches.pop().unwrap();
+        assert_eq!(rb.num_rows(), 1);
+        assert_eq!(rb.num_columns(), 2);
+        assert_eq!(
+            rb.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        assert_eq!(
+            rb.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            4
+        );
+
+        let part = PartitionQuery::new(query.as_str(), "TRADE_ID", None, None, 2);
+        let queries = partition(&part, &source_conn).unwrap();
+        assert_eq!(queries.len(), 2);
+
+        let destination = get_arrow(&source_conn, Some(query.to_string()), &queries, None).unwrap();
+        let batches = destination.arrow().unwrap();
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, 4);
+        assert_partition_trade_ids(&batches);
+    }
 }
 
 #[test]
@@ -832,9 +845,7 @@ fn test_db2_testcontainer_query_wrapping_cte_partition() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     if !use_db2_testcontainer() {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 CTE partition test: CONNECTORX_DB2_TESTCONTAINER is not set"
-        );
+        test_db::skip("skipping Db2 CTE partition test: CONNECTORX_DB2_TESTCONTAINER is not set");
         return;
     }
 
@@ -842,7 +853,7 @@ fn test_db2_testcontainer_query_wrapping_cte_partition() {
     let source_conn = parse_source(&conn, None).unwrap();
     let query = db2_cte_partition_edge_query();
 
-    let count = count_query(&query, &GenericDialect {}).unwrap();
+    let count = count_query(&query, &OdbcSqlDialect::Db2).unwrap();
     let destination = get_arrow(&source_conn, None, &[count], None).unwrap();
     assert_single_i64(destination.arrow().unwrap(), 4);
 
@@ -909,7 +920,7 @@ fn assert_partition_trade_ids(batches: &[RecordBatch]) {
     assert_eq!(ids, vec![1, 2, 3, 4]);
 }
 
-fn verify_arrow_results(mut result: Vec<RecordBatch>) {
+fn verify_arrow_results<O: arrow::array::OffsetSizeTrait>(mut result: Vec<RecordBatch>) {
     assert_eq!(result.len(), 1);
     let rb = result.pop().unwrap();
     assert_eq!(rb.num_rows(), 2);
@@ -932,9 +943,11 @@ fn verify_arrow_results(mut result: Vec<RecordBatch>) {
     assert!(rb
         .column(2)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<arrow::array::GenericStringArray<O>>()
         .unwrap()
-        .eq(&LargeStringArray::from(vec!["alpha", "beta"])));
+        .eq(&arrow::array::GenericStringArray::<O>::from(vec![
+            "alpha", "beta"
+        ])));
 }
 
 /// Test that `get_arrow` (which routes through `db2_get_arrow`) preserves the exact
@@ -947,7 +960,7 @@ fn test_db2_fast_path_decimal_precision_and_scale() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some(conn) = db2_url() else {
-        eprintln!("CONNECTORX_SKIP: skipping Db2 fast-path decimal test: DB2_URL is not set");
+        test_db::skip("skipping Db2 fast-path decimal test: DB2_URL is not set");
         return;
     };
 
@@ -1006,4 +1019,68 @@ fn test_db2_fast_path_decimal_precision_and_scale() {
         .downcast_ref::<Decimal128Array>()
         .unwrap();
     assert_eq!(n15_2.value(0), 9_999); // 99.99 * 10^2
+}
+
+#[test]
+fn test_db2_wide_decimal_table_and_stream() {
+    if !use_db2_testcontainer() {
+        test_db::skip("wide decimal needs the seeded db2 fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::db2_odbc_url(), None).unwrap();
+    let queries=[CXQuery::naked("select cast(-1234567890123456789012345.123456 as decimal(31,6)) as amount from sysibm.sysdummy1")];
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table.len(), 1);
+    let amount = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    assert_eq!((amount.precision(), amount.scale()), (31, 6));
+    assert!(!amount.is_null(0));
+    assert_eq!(amount.value(0), -1234567890123456789012345123456_i128);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &queries, 1, None).unwrap();
+    stream.prepare();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
+}
+
+#[test]
+fn test_db2_timestamp_fractional_precision() {
+    if !use_db2_testcontainer() {
+        test_db::skip("timestamp scale requires the Db2 fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::db2_odbc_url(), None).unwrap();
+    let exact = [CXQuery::naked(
+        "select cast('2024-01-02 03:04:05.123456' as timestamp(6)) as ts from sysibm.sysdummy1",
+    )];
+    let table = get_arrow(&conn, None, &exact, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    let column = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(column.value(0).rem_euclid(1_000_000), 123456);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &exact, 1, None).unwrap();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
+    let too_precise = [CXQuery::naked(
+        "select cast('2024-01-02 03:04:05.1234567' as timestamp(7)) as ts from sysibm.sysdummy1",
+    )];
+    let err = get_arrow(&conn, None, &too_precise, None)
+        .err()
+        .expect("must reject sub-microsecond precision");
+    assert!(err.to_string().contains("unsupported temporal precision"));
+    assert!(
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &too_precise, 1, None).is_err()
+    );
 }
