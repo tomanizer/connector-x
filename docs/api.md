@@ -190,3 +190,8 @@ the partition bounds to the selected page. Use a deterministic ordering
 with a unique tie-breaker to select the same rows in every partition.
 The combined output has no guaranteed order. A count over a compound
 query such as `UNION ALL` covers the entire result including duplicates.
+
+PostgreSQL range and text search results keep their original labels,
+including duplicate names, when converted to text. Access duplicate
+Arrow fields by position or set unique aliases in the input query for
+consumers that require distinct names.
