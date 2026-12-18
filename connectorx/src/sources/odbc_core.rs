@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
+pub(crate) use crate::sql_odbc::OdbcSqlDialect;
 use anyhow::anyhow;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use odbc_api::handles::StatementConnection;
@@ -23,7 +24,6 @@ use odbc_api::{
     DataType, Environment, Nullability, Nullable, ResultSetMetadata,
 };
 use rust_decimal::{Decimal, Error as DecimalParseError};
-use sqlparser::dialect::{Dialect, GenericDialect, MsSqlDialect};
 
 use crate::{
     errors::ConnectorXError,
@@ -35,7 +35,7 @@ use crate::{
         },
         PartitionParser, SourcePartition,
     },
-    sql::{count_query, CXQuery},
+    sql::CXQuery,
     typesystem::TypeSystem,
 };
 
@@ -45,6 +45,7 @@ pub(crate) type OdbcBlockCursor = BlockCursor<OdbcCursor, ColumnarAnyBuffer>;
 pub(crate) const MAX_BATCH_SIZE: usize = 65_536;
 pub(crate) const MAX_STR_LEN: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_VARIABLE_COLUMN_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_BATCH_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OdbcLobStrategy {
@@ -129,7 +130,8 @@ pub(crate) fn connection_limiter(
     if max_connections == 0 {
         return Err(anyhow!("max_connections must be at least 1"));
     }
-    Ok(OdbcConnectionLimiter::new(max_connections))
+    // Bound concurrent driver buffers even for an unbounded partition list.
+    Ok(OdbcConnectionLimiter::new(max_connections.min(8)))
 }
 
 pub(crate) fn validate_batch_and_buffer_limits(
@@ -176,6 +178,76 @@ pub(crate) fn validate_batch_and_buffer_limits(
         ));
     }
     Ok(())
+}
+
+/// Bytes one row occupies in a bound ODBC column buffer, including its length
+/// indicator.
+fn buffer_desc_row_bytes(desc: BufferDesc) -> usize {
+    let indicator = std::mem::size_of::<isize>();
+    let value = match desc {
+        BufferDesc::Text { max_str_len } => max_str_len.saturating_add(1),
+        BufferDesc::WText { max_str_len } => max_str_len.saturating_add(1).saturating_mul(2),
+        BufferDesc::Binary { max_bytes } => max_bytes,
+        _ => 16,
+    };
+    value.saturating_add(indicator)
+}
+
+/// Returns the batch size to bind for `schema`, shrinking `batch_size` when the
+/// driver-reported column widths would make the batch buffers exceed
+/// `MAX_VARIABLE_COLUMN_BUFFER_BYTES` for one column or `MAX_BATCH_BUFFER_BYTES`
+/// in total. Driver widths are not capped by `max_str_len`, so a long/LOB column
+/// could otherwise reserve gigabytes per batch.
+pub(crate) fn bounded_batch_size<TS>(
+    source_name: &'static str,
+    schema: &[TS],
+    column_buffer_max_lens: &[usize],
+    names: &[String],
+    batch_size: usize,
+) -> Result<usize, anyhow::Error>
+where
+    TS: OdbcTypePolicy,
+{
+    if schema.len() != column_buffer_max_lens.len()
+        || schema.len() != names.len()
+        || batch_size == 0
+    {
+        return Err(anyhow!("inconsistent ODBC buffer metadata or empty batch"));
+    }
+    let mut widest = 0_usize;
+    let mut widest_index = 0_usize;
+    let mut row_bytes = 0_usize;
+    for (index, (ty, &max_len)) in schema.iter().zip(column_buffer_max_lens).enumerate() {
+        let bytes = buffer_desc_row_bytes(ty.buffer_desc(max_len));
+        row_bytes = row_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow!("ODBC row width overflow"))?;
+        if bytes > widest {
+            widest = bytes;
+            widest_index = index;
+        }
+    }
+    if row_bytes == 0 {
+        return Ok(batch_size);
+    }
+    let column_name = names
+        .get(widest_index)
+        .map(String::as_str)
+        .unwrap_or("<unnamed>");
+    if row_bytes > MAX_BATCH_BUFFER_BYTES || widest > MAX_VARIABLE_COLUMN_BUFFER_BYTES {
+        return Err(anyhow!(
+            "{source_name} column {column_name:?} (index {widest_index}) needs {widest} bytes per value, row needs {row_bytes} bytes exceeding the {MAX_BATCH_BUFFER_BYTES}-byte batch limit; use lob_strategy=piecewise or CAST/SUBSTR the column"
+        ));
+    }
+    let bounded = batch_size
+        .min(MAX_VARIABLE_COLUMN_BUFFER_BYTES / widest)
+        .min(MAX_BATCH_BUFFER_BYTES / row_bytes);
+    if bounded < batch_size {
+        log::warn!(
+            "{source_name} reducing ODBC batch size from {batch_size} to {bounded} rows: column {column_name:?} needs {widest} bytes per value and a row needs {row_bytes} bytes of bound buffers"
+        );
+    }
+    Ok(bounded)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -329,6 +401,12 @@ pub trait OdbcTypePolicy: TypeSystem + Copy + Debug {
     /// fallback for drivers that do not report useful metadata, not a cap on
     /// precise driver-reported widths.
     fn buffer_max_len(self, data_type: DataType, default_max_len: usize) -> usize {
+        if data_type
+            .column_size()
+            .is_some_and(|n| n.get() > usize::MAX / 4)
+        {
+            return usize::MAX;
+        }
         match self.buffer_desc(default_max_len) {
             BufferDesc::Text { .. } => data_type
                 .utf8_len()
@@ -347,14 +425,6 @@ pub trait OdbcTypePolicy: TypeSystem + Copy + Debug {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OdbcSqlDialect {
-    #[cfg_attr(not(any(feature = "src_odbc", feature = "src_db2")), allow(dead_code))]
-    Generic,
-    #[cfg_attr(not(feature = "src_sybase"), allow(dead_code))]
-    MsSql,
-}
-
 impl OdbcSqlDialect {
     fn fetch_count<E>(
         self,
@@ -367,31 +437,18 @@ impl OdbcSqlDialect {
     where
         E: OdbcCoreError,
     {
-        match self {
-            Self::Generic => fetch_count(
-                source_name,
-                conn,
-                query,
-                &GenericDialect {},
-                connection_limiter,
-                execution_options,
-            ),
-            Self::MsSql => fetch_count(
-                source_name,
-                conn,
-                query,
-                &MsSqlDialect {},
-                connection_limiter,
-                execution_options,
-            ),
-        }
+        let count = self.count_query(&CXQuery::naked(query))?;
+        fetch_count_query(
+            source_name,
+            conn,
+            count.as_str(),
+            connection_limiter,
+            execution_options,
+        )
     }
 
-    fn count_query(self, query: &CXQuery<String>) -> Result<CXQuery<String>, ConnectorXError> {
-        match self {
-            Self::Generic => count_query(query, &GenericDialect {}),
-            Self::MsSql => count_query(query, &MsSqlDialect {}),
-        }
+    fn count_query(self, query: &CXQuery) -> Result<CXQuery, ConnectorXError> {
+        crate::sql_odbc::count_query(query, &self)
     }
 }
 
@@ -401,7 +458,6 @@ pub(crate) struct OdbcSourceState<TS, E> {
     pub(crate) queries: Vec<CXQuery<String>>,
     pub(crate) names: Vec<String>,
     pub(crate) schema: Vec<TS>,
-    pub(crate) column_buffer_max_lens: Vec<usize>,
     pub(crate) batch_size: usize,
     pub(crate) max_str_len: usize,
     pub(crate) connection_limiter: Arc<OdbcConnectionLimiter>,
@@ -430,7 +486,6 @@ where
             queries: vec![],
             names: vec![],
             schema: vec![],
-            column_buffer_max_lens: vec![],
             batch_size,
             max_str_len,
             connection_limiter: runtime_options.connection_limiter,
@@ -461,7 +516,7 @@ where
         }
 
         let first_query = self.queries[0].to_string();
-        let (names, schema, column_buffer_max_lens) = fetch_metadata::<TS, E, _>(
+        let metadata = fetch_metadata_with_data_types::<TS, E, _>(
             TS::source_name(),
             &self.conn,
             &first_query,
@@ -471,9 +526,8 @@ where
             None,
             map_type,
         )?;
-        self.names = names;
-        self.schema = schema;
-        self.column_buffer_max_lens = column_buffer_max_lens;
+        self.names = metadata.names;
+        self.schema = metadata.schema;
         Ok(())
     }
 
@@ -507,7 +561,7 @@ where
                     query,
                     &self.names,
                     &self.schema,
-                    &self.column_buffer_max_lens,
+                    self.max_str_len,
                     self.batch_size,
                     Arc::clone(&self.connection_limiter),
                     self.execution_options,
@@ -525,7 +579,7 @@ pub(crate) struct OdbcSourcePartition<TS, E> {
     query: CXQuery<String>,
     names: Arc<[String]>,
     schema: Arc<[TS]>,
-    column_buffer_max_lens: Vec<usize>,
+    max_str_len: usize,
     nrows: usize,
     ncols: usize,
     batch_size: usize,
@@ -547,7 +601,7 @@ where
         query: &CXQuery<String>,
         names: &[String],
         schema: &[TS],
-        column_buffer_max_lens: &[usize],
+        max_str_len: usize,
         batch_size: usize,
         connection_limiter: Arc<OdbcConnectionLimiter>,
         execution_options: OdbcExecutionOptions,
@@ -560,7 +614,7 @@ where
             query: query.clone(),
             names: names.to_vec().into(),
             schema: schema.to_vec().into(),
-            column_buffer_max_lens: column_buffer_max_lens.to_vec(),
+            max_str_len,
             nrows: 0,
             ncols: schema.len(),
             batch_size,
@@ -600,17 +654,31 @@ where
 
     fn parser(&mut self) -> Result<Self::Parser<'_>, Self::Error> {
         let connection_permit = self.connection_limiter.acquire();
-        let cursor = execute_query::<E>(
+        let mut cursor = execute_query::<E>(
             TS::source_name(),
             &self.conn,
             self.query.as_str(),
             self.execution_options,
         )?;
-        let buffer = ColumnarAnyBuffer::try_from_descs(
+        if cursor.num_result_cols()? as usize != self.schema.len() {
+            return Err(anyhow!("ODBC partition column count changed").into());
+        }
+        let mut widths = Vec::with_capacity(self.schema.len());
+        for (i, ty) in self.schema.iter().enumerate() {
+            widths.push(ty.buffer_max_len(cursor.col_data_type((i + 1) as u16)?, self.max_str_len));
+        }
+        let batch_size = bounded_batch_size(
+            TS::source_name(),
+            &self.schema,
+            &widths,
+            &self.names,
             self.batch_size,
+        )?;
+        let buffer = ColumnarAnyBuffer::try_from_descs(
+            batch_size,
             self.schema
                 .iter()
-                .zip(&self.column_buffer_max_lens)
+                .zip(&widths)
                 .map(|(ty, max_len)| ty.buffer_desc(*max_len)),
         )?;
         let cursor = cursor.bind_buffer(buffer)?;
@@ -781,7 +849,7 @@ where
         }
 
         self.batch.nrows = 0;
-        if let Some(batch) = self.cursor.fetch()? {
+        if let Some(batch) = self.cursor.fetch_with_truncation_check(true)? {
             let num_rows = batch.num_rows();
             let num_cols = batch.num_cols();
             self.batch.nrows = num_rows;
@@ -1008,6 +1076,27 @@ macro_rules! ensure_column {
 }
 
 impl OdbcColumn {
+    #[cfg(feature = "dst_arrow")]
+    fn append_piecewise_row(&mut self, row: &mut Self) -> anyhow::Result<()> {
+        // Move the payload, retaining the one-row vector for the next fetch.
+        match row {
+            Self::Bytes(v) => self.ensure_bytes().append(v),
+            Self::NullableU8(v) => self.ensure_nullable_u8().append(v),
+            Self::NullableI8(v) => self.ensure_nullable_i8().append(v),
+            Self::NullableI16(v) => self.ensure_nullable_i16().append(v),
+            Self::NullableI32(v) => self.ensure_nullable_i32().append(v),
+            Self::NullableI64(v) => self.ensure_nullable_i64().append(v),
+            Self::NullableF32(v) => self.ensure_nullable_f32().append(v),
+            Self::NullableF64(v) => self.ensure_nullable_f64().append(v),
+            Self::NullableBool(v) => self.ensure_nullable_bool().append(v),
+            Self::NullableDate(v) => self.ensure_nullable_date().append(v),
+            Self::NullableTime(v) => self.ensure_nullable_time().append(v),
+            Self::NullableTimestamp(v) => self.ensure_nullable_timestamp().append(v),
+            _ => return Err(anyhow!("unsupported piecewise row buffer")),
+        }
+        Ok(())
+    }
+
     fn replace_from_slice<E>(
         &mut self,
         column: AnySlice<'_>,
@@ -1221,7 +1310,7 @@ impl OdbcColumn {
         }
     }
 
-    fn bytes(&self, row_index: usize) -> Option<Option<&[u8]>> {
+    pub(crate) fn bytes(&self, row_index: usize) -> Option<Option<&[u8]>> {
         match self {
             Self::Bytes(values) => Some(values.get(row_index).and_then(Option::as_deref)),
             Self::Unsupported => Some(None),
@@ -1634,38 +1723,6 @@ where
     Ok(environment()?)
 }
 
-pub(crate) fn fetch_metadata<T, E, F>(
-    source_name: &'static str,
-    conn: &str,
-    query: &str,
-    default_max_len: usize,
-    connection_limiter: &Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-    pre_execution_queries: Option<&[String]>,
-    map_type: F,
-) -> Result<(Vec<String>, Vec<T>, Vec<usize>), E>
-where
-    E: OdbcCoreError,
-    T: OdbcTypePolicy,
-    F: Fn(DataType, Nullability, &str) -> Result<T, E>,
-{
-    let metadata = fetch_metadata_with_data_types(
-        source_name,
-        conn,
-        query,
-        default_max_len,
-        connection_limiter,
-        execution_options,
-        pre_execution_queries,
-        map_type,
-    )?;
-    Ok((
-        metadata.names,
-        metadata.schema,
-        metadata.column_buffer_max_lens,
-    ))
-}
-
 pub(crate) struct OdbcMetadata<T> {
     pub(crate) names: Vec<String>,
     pub(crate) schema: Vec<T>,
@@ -1727,7 +1784,21 @@ where
     for col in 1..=ncols {
         let column_name = cursor.col_name(col)?;
         let data_type = cursor.col_data_type(col)?;
-        let nullability = cursor.col_nullability(col)?;
+        // IBM CLI can return the timestamp display width for SQL_DESC_PRECISION.
+        // SQLDescribeCol provides the fractional digits and nullability for this
+        // same cursor, without executing a separate metadata query. Do not
+        // clamp a real high-precision timestamp to fit Arrow microseconds.
+        let (data_type, nullability) =
+            if matches!(data_type, DataType::Timestamp { precision: 19.. }) {
+                let mut description = odbc_api::ColumnDescription::default();
+                cursor.describe_col(col, &mut description)?;
+                if !matches!(description.data_type, DataType::Timestamp { .. }) {
+                    return Err(anyhow!("inconsistent ODBC timestamp metadata").into());
+                }
+                (description.data_type, description.nullability)
+            } else {
+                (data_type, cursor.col_nullability(col)?)
+            };
         let ty = map_type(data_type, nullability, &column_name)?;
         buffer_max_lens.push(ty.buffer_max_len(data_type, default_max_len));
         schema.push(ty);
@@ -1741,29 +1812,6 @@ where
         column_buffer_max_lens: buffer_max_lens,
         data_types,
     })
-}
-
-pub(crate) fn fetch_count<E, D>(
-    source_name: &'static str,
-    conn: &str,
-    query: &str,
-    dialect: &D,
-    connection_limiter: &Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-) -> Result<usize, E>
-where
-    E: OdbcCoreError,
-    D: Dialect,
-{
-    let cxq = CXQuery::Naked(query.to_string());
-    let cquery = count_query(&cxq, dialect)?;
-    fetch_count_query(
-        source_name,
-        conn,
-        cquery.as_str(),
-        connection_limiter,
-        execution_options,
-    )
 }
 
 pub(crate) fn fetch_count_query<E>(
@@ -1780,7 +1828,9 @@ where
     let mut cursor = execute_query::<E>(source_name, conn, query, execution_options)?;
     let buffer = TextRowSet::for_cursor(1, &mut cursor, Some(64))?;
     let mut cursor = cursor.bind_buffer(buffer)?;
-    let batch = cursor.fetch()?.ok_or_else(E::get_nrows_failed)?;
+    let batch = cursor
+        .fetch_with_truncation_check(true)?
+        .ok_or_else(E::get_nrows_failed)?;
     let raw_value = batch.at(0, 0).ok_or_else(E::get_nrows_failed)?;
     let parsed_value = parse_i64_with_ty::<E>(raw_value, "usize")?;
     Ok(usize::try_from(parsed_value)
@@ -1793,16 +1843,20 @@ pub(crate) fn fetch_i64_pair<E>(
     source_name: &'static str,
     column_name: &str,
     execution_options: OdbcExecutionOptions,
+    pre: Option<&[String]>,
 ) -> Result<(i64, i64), E>
 where
     E: OdbcCoreError,
 {
     let connection_limiter = OdbcConnectionLimiter::new(1);
     let _connection_permit = connection_limiter.acquire();
-    let mut cursor = execute_query::<E>(source_name, conn, query, execution_options)?;
+    let mut cursor =
+        execute_query_with_pre_execution::<E>(source_name, conn, query, execution_options, pre)?;
     let buffer = TextRowSet::for_cursor(1, &mut cursor, Some(128))?;
     let mut cursor = cursor.bind_buffer(buffer)?;
-    let batch = cursor.fetch()?.ok_or_else(E::get_nrows_failed)?;
+    let batch = cursor
+        .fetch_with_truncation_check(true)?
+        .ok_or_else(E::get_nrows_failed)?;
     let min = parse_partition_bound::<E>(batch.at(0, 0), source_name, column_name, "min")?;
     let max = parse_partition_bound::<E>(batch.at(1, 0), source_name, column_name, "max")?;
     Ok((min, max))
@@ -2054,6 +2108,9 @@ where
         month: value.month,
         day: value.day,
     })?;
+    if value.fraction % 1000 != 0 {
+        return Err(anyhow!("ODBC timestamp exceeds microsecond precision").into());
+    }
     date.and_hms_nano_opt(
         value.hour.into(),
         value.minute.into(),
@@ -2122,11 +2179,82 @@ where
     Ok(bytes_to_str::<E>(trim_ascii(bytes), "f64")?.parse::<f64>()?)
 }
 
+pub(crate) fn decimal_metadata(precision: usize, scale: i16) -> anyhow::Result<(u8, i8)> {
+    if !(1..=38).contains(&precision) || scale < 0 || scale as usize > precision {
+        return Err(anyhow!(
+            "unsupported ODBC Decimal128 precision {precision} and scale {scale}"
+        ));
+    }
+    Ok((precision as u8, scale as i8))
+}
+
 pub(crate) fn parse_decimal<E>(bytes: &[u8]) -> Result<Decimal, E>
 where
     E: OdbcCoreError,
 {
-    Ok(bytes_to_str::<E>(trim_ascii(bytes), "Decimal")?.parse::<Decimal>()?)
+    Ok(Decimal::from_str_exact(bytes_to_str::<E>(
+        trim_ascii(bytes),
+        "Decimal",
+    )?)?)
+}
+
+/// Parses plain decimal text (`[+-]digits[.digits]`) into the `i128` mantissa of
+/// an Arrow `Decimal128(precision, scale)` value without going through
+/// `rust_decimal`, which is limited to 28 significant digits.
+///
+/// Values are never rounded: extra fraction digits beyond `scale` must be zeros,
+/// and the integer part must fit in `precision - scale` digits.
+pub(crate) fn parse_decimal_mantissa<E>(bytes: &[u8], precision: u8, scale: u8) -> Result<i128, E>
+where
+    E: OdbcCoreError,
+{
+    let invalid = |reason: &str| E::parse_value(reason.to_owned(), "Decimal128");
+    if precision == 0 || precision > 38 || scale > precision {
+        return Err(invalid("unsupported Decimal128 precision/scale"));
+    }
+
+    let text = trim_ascii(bytes);
+    let (negative, digits) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, text),
+    };
+    let (int_part, frac_part) = match digits.iter().position(|b| *b == b'.') {
+        Some(dot) => (&digits[..dot], &digits[dot + 1..]),
+        None => (digits, &digits[..0]),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.iter().all(u8::is_ascii_digit)
+        || !frac_part.iter().all(u8::is_ascii_digit)
+    {
+        return Err(invalid("not a plain decimal number"));
+    }
+
+    let scale = usize::from(scale);
+    let (kept_frac, extra_frac) = frac_part.split_at(frac_part.len().min(scale));
+    if extra_frac.iter().any(|b| *b != b'0') {
+        return Err(invalid("more fraction digits than the column scale"));
+    }
+    let int_digits = match int_part.iter().position(|b| *b != b'0') {
+        Some(first) => &int_part[first..],
+        None => &int_part[..0],
+    };
+    if int_digits.len() > usize::from(precision) - scale {
+        return Err(invalid(
+            "more integer digits than the column precision allows",
+        ));
+    }
+
+    // At most 38 digits in total, so this cannot overflow i128.
+    let mut mantissa: i128 = 0;
+    for digit in int_digits
+        .iter()
+        .chain(kept_frac)
+        .chain(std::iter::repeat(&b'0').take(scale - kept_frac.len()))
+    {
+        mantissa = mantissa * 10 + i128::from(digit - b'0');
+    }
+    Ok(if negative { -mantissa } else { mantissa })
 }
 
 pub(crate) fn parse_date<E>(bytes: &[u8]) -> Result<NaiveDate, E>
@@ -2139,11 +2267,21 @@ where
     )?)
 }
 
+fn check_microseconds<E: OdbcCoreError>(s: &str) -> Result<(), E> {
+    if let Some((_, fraction)) = s.split_once('.') {
+        if fraction.as_bytes().iter().skip(6).any(|&c| c != b'0') {
+            return Err(anyhow!("ODBC time exceeds microsecond precision").into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_time<E>(bytes: &[u8]) -> Result<NaiveTime, E>
 where
     E: OdbcCoreError,
 {
     let s = bytes_to_str::<E>(trim_ascii(bytes), "NaiveTime")?;
+    check_microseconds::<E>(s)?;
     NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
         .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M:%S"))
         .map_err(E::from)
@@ -2154,6 +2292,7 @@ where
     E: OdbcCoreError,
 {
     let s = bytes_to_str::<E>(trim_ascii(bytes), "NaiveDateTime")?;
+    check_microseconds::<E>(s)?;
     NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
         .map_err(E::from)
@@ -2646,10 +2785,9 @@ mod tests {
             conn: String::new(),
             queries: Vec::new(),
             cancelled,
-            names: Arc::from(Vec::<String>::new().into_boxed_slice()),
-            schema: Arc::from(Vec::<TestType>::new().into_boxed_slice()),
-            column_buffer_max_lens: Arc::from(Vec::<usize>::new().into_boxed_slice()),
-            use_piecewise_lobs: false,
+            max_str_len: 1024,
+            lob_strategy: OdbcLobStrategy::Bounded,
+            map_type: Box::new(|_, _, _| Ok(TestType::Text)),
             batch_size: 1,
             connection_limiter: OdbcConnectionLimiter::new(1),
             execution_options: OdbcExecutionOptions::default(),
@@ -2667,7 +2805,7 @@ mod tests {
     fn stream_queue_capacity_is_bounded_by_active_connections() {
         assert_eq!(stream_queue_capacity(1, 1), 2);
         assert_eq!(stream_queue_capacity(4, 2), 4);
-        assert_eq!(stream_queue_capacity(100, 100), 64);
+        assert_eq!(stream_queue_capacity(100, 100), 4);
     }
 
     #[cfg(feature = "dst_arrow")]
@@ -2712,6 +2850,76 @@ mod tests {
 
     #[cfg(feature = "dst_arrow")]
     #[test]
+    fn producer_error_after_batch_is_not_eof() {
+        let mut iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
+            Vec::new(),
+            Arc::new(Schema::empty()),
+            test_stream_plan(2, Arc::new(AtomicBool::new(false))),
+        );
+        iter.plan.take();
+        let sender = iter.sender.take().unwrap();
+        sender
+            .send(Ok(RecordBatch::new_empty(Arc::new(Schema::empty()))))
+            .unwrap();
+        sender
+            .send(Err(ConnectorXError::Other(anyhow!("injected"))))
+            .unwrap();
+        drop(sender);
+        assert!(iter.next_batch().unwrap().is_ok());
+        assert!(iter
+            .next_batch()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("injected"));
+        assert!(iter.next_batch().is_none());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
+    fn worker_panic_is_reported_once() {
+        let mut iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
+            Vec::new(),
+            Arc::new(Schema::empty()),
+            test_stream_plan(1, Arc::new(AtomicBool::new(false))),
+        );
+        iter.plan.take();
+        iter.sender.take();
+        iter.worker = Some(thread::spawn(|| panic!("injected")));
+        assert!(iter.next_batch().unwrap().is_err());
+        assert!(iter.next_batch().is_none());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
+    fn slow_reader_drop_releases_blocked_sender_and_permit() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plan = test_stream_plan(1, cancel.clone());
+        let limiter = plan.connection_limiter.clone();
+        let iter = OdbcRecordBatchIterator::<TestType, TestError>::new(
+            Vec::new(),
+            Arc::new(Schema::empty()),
+            plan,
+        );
+        let tx = iter.sender.as_ref().unwrap().clone();
+        let empty = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        tx.send(Ok(empty.clone())).unwrap();
+        let permit = limiter.acquire();
+        let (done, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(tx.send(Ok(empty)).is_err());
+            drop(permit);
+            done.send(()).unwrap();
+        });
+        drop(iter);
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(*limiter.lock_active_connections(), 0);
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
     fn empty_stream_worker_is_joined_after_channel_closes() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut iterator = OdbcRecordBatchIterator::<TestType, TestError>::new(
@@ -2722,7 +2930,7 @@ mod tests {
 
         iterator.prepare();
         assert!(iterator.worker.is_some());
-        assert!(iterator.next_batch_result().unwrap().is_none());
+        assert!(iterator.next_batch().transpose().unwrap().is_none());
         assert!(iterator.worker.is_none());
     }
 
@@ -2843,6 +3051,8 @@ mod tests {
 
     #[test]
     fn parses_numeric_and_temporal_values() {
+        assert!(parse_time::<TestError>(b"12:34:56.1234561").is_err());
+        assert!(parse_timestamp::<TestError>(b"2026-05-07 12:34:56.1234561").is_err());
         assert_eq!(parse_u8::<TestError>(b"255").unwrap(), 255);
         assert_eq!(parse_i16::<TestError>(b"-12").unwrap(), -12);
         assert_eq!(parse_i32::<TestError>(b"1234").unwrap(), 1234);
@@ -2920,6 +3130,106 @@ mod tests {
             }
             other => panic!("unexpected result: {:?}", other),
         }
+    }
+
+    #[test]
+    fn parses_decimal_text_into_exact_decimal128_mantissas() {
+        let parse = |text: &[u8], precision, scale| {
+            parse_decimal_mantissa::<TestError>(text, precision, scale)
+        };
+
+        assert_eq!(parse(b"123.45", 5, 2).unwrap(), 12345);
+        assert_eq!(parse(b" -0.000 ", 10, 3).unwrap(), 0);
+        assert_eq!(parse(b"+.5", 3, 2).unwrap(), 50);
+        assert_eq!(parse(b"7.", 3, 1).unwrap(), 70);
+        assert_eq!(parse(b"000042.10", 6, 2).unwrap(), 4210);
+        // Extra fraction digits are accepted only when they are zeros.
+        assert_eq!(parse(b"1.500000", 5, 2).unwrap(), 150);
+
+        // Beyond rust_decimal's 28 significant digits: DECIMAL(31,6) and (38,x).
+        assert_eq!(
+            parse(b"1234567890123456789012345.123456", 31, 6).unwrap(),
+            1234567890123456789012345123456_i128
+        );
+        assert_eq!(
+            parse(b"-99999999999999999999999999999999999999", 38, 0).unwrap(),
+            -99999999999999999999999999999999999999_i128
+        );
+        assert_eq!(
+            parse(b"1234567890123456789012345678.0123456789", 38, 10).unwrap(),
+            12345678901234567890123456780123456789_i128
+        );
+        // 28 / 29 significant digit boundary.
+        assert_eq!(
+            parse(b"9999999999999999999999999999", 28, 0).unwrap(),
+            9999999999999999999999999999_i128
+        );
+        assert_eq!(
+            parse(b"99999999999999999999999999999", 29, 0).unwrap(),
+            99999999999999999999999999999_i128
+        );
+    }
+
+    #[test]
+    fn rejects_decimal_text_that_would_need_rounding_or_overflow() {
+        let parse = |text: &[u8], precision, scale| {
+            parse_decimal_mantissa::<TestError>(text, precision, scale)
+        };
+
+        assert!(parse(b"1.235", 5, 2).is_err(), "must not round");
+        assert!(parse(b"1000", 5, 2).is_err(), "integer part exceeds p-s");
+        assert!(parse(b"999", 5, 2).is_ok());
+        assert!(parse(b"", 5, 2).is_err());
+        assert!(parse(b"-", 5, 2).is_err());
+        assert!(parse(b".", 5, 2).is_err());
+        assert!(parse(b"1.2.3", 5, 2).is_err());
+        assert!(parse(b"12a", 5, 2).is_err());
+        assert!(
+            parse(b"1", 39, 0).is_err(),
+            "Decimal128 max precision is 38"
+        );
+        assert!(parse(b"1", 2, 3).is_err(), "scale cannot exceed precision");
+    }
+
+    #[test]
+    fn decimal_limits_and_metadata() {
+        for precision in [28, 29, 31, 38] {
+            let n = 10_i128.pow(precision) - 1;
+            for value in [n, -n] {
+                assert_eq!(
+                    parse_decimal_mantissa::<TestError>(
+                        value.to_string().as_bytes(),
+                        precision as u8,
+                        0
+                    )
+                    .unwrap(),
+                    value
+                );
+            }
+        }
+        for (p, s) in [(0, 0), (39, 0), (3, -1), (2, 3), (38, 128)] {
+            assert!(decimal_metadata(p, s).is_err());
+        }
+        assert!(parse_decimal::<TestError>(b"1.00000000000000000000000000001").is_err());
+    }
+
+    #[cfg(feature = "dst_arrow")]
+    #[test]
+    fn decimal_arrays_preserve_values_wider_than_rust_decimal() {
+        use arrow::array::{Array, Decimal128Array};
+
+        let column = OdbcColumn::Bytes(vec![
+            Some(b"1234567890123456789012345.123456".to_vec()),
+            Some(b"-0.000001".to_vec()),
+            None,
+        ]);
+        let array = build_decimal_array_from_owned::<TestError>(&column, 3, true, 31, 6).unwrap();
+        let array = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(array.value(0), 1234567890123456789012345123456_i128);
+        assert_eq!(array.value(1), -1);
+        assert!(array.is_null(2));
+        assert_eq!(array.precision(), 31);
+        assert_eq!(array.scale(), 6);
     }
 
     #[test]
@@ -3009,6 +3319,87 @@ mod tests {
     }
 
     #[test]
+    fn rejects_overflow_including_one_oversized_row() {
+        let names = vec!["a".into(), "b".into()];
+        for width in [usize::MAX, MAX_BATCH_BUFFER_BYTES / 2] {
+            assert!(
+                bounded_batch_size("Test", &[TestType::Text; 2], &[width; 2], &names, 1).is_err()
+            );
+        }
+        assert!(bounded_batch_size("Test", &[TestType::Text], &[], &names, 1).is_err());
+        assert_eq!(
+            connection_limiter(None, usize::MAX)
+                .unwrap()
+                .max_connections(),
+            8
+        );
+    }
+
+    #[test]
+    fn bounded_batch_size_keeps_small_rows_unchanged() {
+        let names = vec!["id".to_string(), "name".to_string()];
+        let batch = bounded_batch_size(
+            "Test",
+            &[TestType::I32, TestType::Text],
+            &[0, 1020],
+            &names,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(batch, 1024);
+    }
+
+    #[test]
+    fn bounded_batch_size_shrinks_for_wide_driver_reported_columns() {
+        // A CLOB(1M)-style column: utf8_len reports 4 MiB per value, which at
+        // 1024 rows would reserve 4 GiB for one column.
+        let names = vec!["id".to_string(), "doc".to_string()];
+        let batch = bounded_batch_size(
+            "Test",
+            &[TestType::I32, TestType::Text],
+            &[0, 4 * 1024 * 1024],
+            &names,
+            1024,
+        )
+        .unwrap();
+        assert!(batch < 1024);
+        assert!(batch >= 1);
+        assert!(batch * (4 * 1024 * 1024 + 1) <= MAX_VARIABLE_COLUMN_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn bounded_batch_size_caps_total_row_buffers() {
+        // Many medium-width columns each fit, but together exceed the batch cap.
+        let schema = vec![TestType::WText; 64];
+        let max_lens = vec![32 * 1024; 64];
+        let names: Vec<String> = (0..64).map(|i| format!("c{i}")).collect();
+        let batch = bounded_batch_size("Test", &schema, &max_lens, &names, 4096).unwrap();
+        let row_bytes: usize = schema
+            .iter()
+            .zip(&max_lens)
+            .map(|(ty, &len)| buffer_desc_row_bytes(ty.buffer_desc(len)))
+            .sum();
+        assert!(batch < 4096);
+        assert!(batch * row_bytes <= MAX_BATCH_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn bounded_batch_size_rejects_single_values_beyond_the_column_limit() {
+        let names = vec!["blob".to_string()];
+        let err = bounded_batch_size(
+            "Test",
+            &[TestType::Binary],
+            &[MAX_VARIABLE_COLUMN_BUFFER_BYTES + 1],
+            &names,
+            1024,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"blob\""), "{err}");
+        assert!(err.contains("lob_strategy=piecewise"), "{err}");
+    }
+
+    #[test]
     fn falls_back_to_default_buffer_length_without_metadata() {
         assert_eq!(
             TestType::Text.buffer_max_len(DataType::LongVarchar { length: None }, 1024),
@@ -3032,6 +3423,22 @@ mod tests {
     #[cfg(feature = "dst_arrow")]
     #[test]
     fn piecewise_lob_strategy_only_selects_long_or_unknown_variable_columns() {
+        #[cfg(feature = "src_sybase")]
+        assert!(uses_piecewise_lobs(
+            OdbcLobStrategy::Piecewise,
+            &[crate::sources::sybase::SybaseTypeSystem::Binary(false)],
+            &[DataType::LongVarbinary {
+                length: NonZeroUsize::new(128)
+            }],
+            1024,
+        ));
+        // ASE binds IMAGE through a text buffer for FreeTDS hex.
+        assert!(uses_piecewise_lobs(
+            OdbcLobStrategy::Piecewise,
+            &[TestType::Text],
+            &[DataType::LongVarbinary { length: None }],
+            1024,
+        ));
         assert!(!uses_piecewise_lobs(
             OdbcLobStrategy::Bounded,
             &[TestType::Text],
@@ -3490,7 +3897,6 @@ use crate::{
     arrow_batch_iter::RecordBatchIterator,
     constants::SECONDS_IN_DAY,
     destinations::arrow::{ArrowDestination, ArrowTypeSystem},
-    utils::decimal_to_i128,
 };
 #[cfg(feature = "dst_arrow")]
 use arrow::{
@@ -3602,28 +4008,15 @@ pub(crate) fn naive_time_to_micro(value: NaiveTime) -> i64 {
 }
 
 #[cfg(feature = "dst_arrow")]
-fn append_decimal<E: OdbcCoreError>(
-    builder: &mut Decimal128Builder,
-    decimal: Decimal,
-    scale: i8,
-) -> Result<(), E> {
-    if scale < 0 {
-        return Err(ConnectorXError::cannot_produce::<Decimal>(Some(format!(
-            "negative decimal scale {scale}"
-        )))
-        .into());
-    }
-    builder.append_value(decimal_to_i128(decimal, scale as u32)?);
-    Ok(())
-}
-
-#[cfg(feature = "dst_arrow")]
 fn append_decimal_value<E: OdbcCoreError>(
     builder: &mut Decimal128Builder,
     bytes: &[u8],
+    precision: u8,
     scale: i8,
 ) -> Result<(), E> {
-    append_decimal::<E>(builder, parse_decimal::<E>(bytes)?, scale)
+    let scale = u8::try_from(scale).map_err(|_| anyhow!("negative ODBC decimal scale"))?;
+    builder.append_value(parse_decimal_mantissa::<E>(bytes, precision, scale)?);
+    Ok(())
 }
 
 // local macro used by the array builder functions below
@@ -3846,7 +4239,9 @@ pub(crate) fn build_decimal_array<E: OdbcCoreError>(
         AnySlice::Text(view) => {
             for row_index in 0..nrows {
                 match view.get(row_index) {
-                    Some(bytes) => append_decimal_value::<E>(&mut builder, bytes, scale)?,
+                    Some(bytes) => {
+                        append_decimal_value::<E>(&mut builder, bytes, precision, scale)?
+                    }
                     None => {
                         require_nullable::<E>(nullable, "Decimal")?;
                         builder.append_null();
@@ -3866,7 +4261,7 @@ pub(crate) fn build_decimal_array<E: OdbcCoreError>(
                             row_index,
                             replace_invalid_utf16,
                         )?;
-                        append_decimal_value::<E>(&mut builder, s.as_bytes(), scale)?;
+                        append_decimal_value::<E>(&mut builder, s.as_bytes(), precision, scale)?;
                     }
                     None => {
                         require_nullable::<E>(nullable, "Decimal")?;
@@ -3878,13 +4273,15 @@ pub(crate) fn build_decimal_array<E: OdbcCoreError>(
         other => {
             for row_index in 0..nrows {
                 match odbc_cell_from_column(other, row_index) {
-                    Some(cell) => {
-                        let decimal = match &cell {
-                            OdbcValue::Bytes(bytes) => parse_decimal::<E>(bytes.as_ref())?,
-                            _ => parse_decimal::<E>(cell.to_utf8_string().as_bytes())?,
-                        };
-                        append_decimal::<E>(&mut builder, decimal, scale)?;
-                    }
+                    Some(cell) => match &cell {
+                        OdbcValue::Bytes(bytes) => append_decimal_value::<E>(
+                            &mut builder,
+                            bytes.as_ref(),
+                            precision,
+                            scale,
+                        )?,
+                        _ => return Err(anyhow!("expected exact decimal text").into()),
+                    },
                     None => {
                         require_nullable::<E>(nullable, "Decimal")?;
                         builder.append_null();
@@ -4258,11 +4655,9 @@ pub(crate) fn build_decimal_array_from_owned<E: OdbcCoreError>(
     for row_index in 0..nrows {
         match column.cell(row_index) {
             Some(OdbcValue::Bytes(bytes)) => {
-                append_decimal_value::<E>(&mut builder, bytes.as_ref(), scale)?
+                append_decimal_value::<E>(&mut builder, bytes.as_ref(), precision, scale)?
             }
-            Some(cell) => {
-                append_decimal_value::<E>(&mut builder, cell.to_utf8_string().as_bytes(), scale)?
-            }
+            Some(_) => return Err(anyhow!("expected exact decimal text").into()),
             None => {
                 require_nullable::<E>(nullable, "Decimal")?;
                 builder.append_null();
@@ -4648,15 +5043,8 @@ where
         &connection_limiter,
         execution_options,
         pre_execution_queries,
-        map_type,
+        &map_type,
     )?;
-    let use_piecewise_lobs = uses_piecewise_lobs(
-        lob_strategy,
-        &metadata.schema,
-        &metadata.data_types,
-        max_str_len,
-    );
-
     let (arrow_types, record_schema) = odbc_arrow_schema(&metadata.names, &metadata.schema);
 
     let mut destination = ArrowDestination::new();
@@ -4666,51 +5054,33 @@ where
         Arc::clone(&record_schema),
     );
 
-    let names = Arc::from(metadata.names.into_boxed_slice());
-    let schema = Arc::from(metadata.schema.into_boxed_slice());
-    let column_buffer_max_lens = Arc::from(metadata.column_buffer_max_lens.into_boxed_slice());
-
     queries.par_iter().try_for_each(|query| {
-        if use_piecewise_lobs {
-            piecewise_fetch_partition::<TS, E, _, _>(
-                conn,
-                query.as_str(),
-                &names,
-                &schema,
-                batch_size,
-                Arc::clone(&connection_limiter),
-                execution_options,
-                pre_execution_queries,
-                replace_invalid_utf16,
-                replace_invalid_utf8,
-                Arc::clone(&record_schema),
-                |record_batch| {
-                    destination
-                        .push_record_batch(record_batch)
-                        .map_err(anyhow::Error::from)?;
-                    Ok(true)
-                },
-                || false,
-            )
-        } else {
-            arrow_fetch_partition::<TS, E>(
-                conn,
-                query.as_str(),
-                &names,
-                &schema,
-                &column_buffer_max_lens,
-                batch_size,
-                Arc::clone(&connection_limiter),
-                execution_options,
-                pre_execution_queries,
-                replace_invalid_utf16,
-                replace_invalid_utf8,
-                Arc::clone(&record_schema),
-                &destination,
-            )
-        }
+        fetch_arrow_partition::<TS, E, _, _>(
+            conn,
+            query.as_str(),
+            max_str_len,
+            lob_strategy,
+            &map_type,
+            batch_size,
+            Arc::clone(&connection_limiter),
+            execution_options,
+            pre_execution_queries,
+            replace_invalid_utf16,
+            replace_invalid_utf8,
+            Arc::clone(&record_schema),
+            |batch| {
+                destination
+                    .push_record_batch(batch)
+                    .map_err(anyhow::Error::from)?;
+                Ok(true)
+            },
+            || false,
+        )
     })?;
 
+    destination
+        .finish_odbc_batches()
+        .map_err(anyhow::Error::from)?;
     Ok(destination)
 }
 
@@ -4788,6 +5158,9 @@ where
         )?;
     }
 
+    destination
+        .finish_odbc_batches()
+        .map_err(anyhow::Error::from)?;
     Ok(destination)
 }
 
@@ -4863,7 +5236,20 @@ fn is_piecewise_lob_candidate<TS>(ty: TS, data_type: DataType, max_str_len: usiz
 where
     TS: OdbcTypePolicy,
 {
+    // FreeTDS exposes IMAGE as binary metadata but returns hex via SQL_C_CHAR.
+    // Select SQLGetData by the reported type before considering the binding.
+    if matches!(data_type, DataType::LongVarbinary { .. }) {
+        return true;
+    }
     match ty.buffer_desc(max_str_len) {
+        BufferDesc::Text { .. }
+            if matches!(
+                data_type,
+                DataType::Varbinary { .. } | DataType::Binary { .. }
+            ) =>
+        {
+            optional_len_exceeds(data_type.column_size(), 2, max_str_len)
+        }
         BufferDesc::Text { .. } => text_lob_exceeds_bound(data_type, max_str_len),
         BufferDesc::WText { .. } => wide_text_lob_exceeds_bound(data_type, max_str_len),
         BufferDesc::Binary { .. } => binary_lob_exceeds_bound(data_type, max_str_len),
@@ -4922,7 +5308,63 @@ fn empty_owned_columns(ncols: usize) -> Vec<OdbcColumn> {
 }
 
 #[cfg(feature = "dst_arrow")]
+fn read_chunked<K: odbc_api::parameter::VarKind>(
+    row: &mut CursorRow<'_>,
+    number: u16,
+    out: &mut Vec<K::Element>,
+    limit: usize,
+    cancelled: &impl Fn() -> bool,
+) -> anyhow::Result<bool> {
+    use odbc_api::parameter::VarCell;
+    let width = std::mem::size_of::<K::Element>();
+    let mut chunk = [K::ZERO; 4096];
+    let mut expected = None;
+    loop {
+        if cancelled() {
+            return Err(anyhow!("ODBC read cancelled"));
+        }
+        chunk[4095] = K::ZERO;
+        let mut cell = VarCell::<_, K>::from_buffer(&mut chunk[..], Indicator::NoTotal);
+        row.get_data(number, &mut cell)?;
+        match cell.indicator() {
+            Indicator::Null if out.is_empty() => return Ok(false),
+            Indicator::Null | Indicator::NoTotal => {
+                return Err(anyhow!("ambiguous SQLGetData length"))
+            }
+            Indicator::Length(bytes) => {
+                if expected.is_some_and(|n| n != bytes)
+                    || bytes % width != 0
+                    || bytes > limit.saturating_sub(std::mem::size_of_val(out.as_slice()))
+                {
+                    return Err(anyhow!(
+                        "invalid SQLGetData length or piecewise batch limit exceeded"
+                    ));
+                }
+                let part = cell
+                    .as_slice()
+                    .ok_or_else(|| anyhow!("missing SQLGetData value"))?;
+                let consumed = std::mem::size_of_val(part);
+                expected = bytes.checked_sub(consumed);
+                if expected.is_none() || cell.is_complete() != (expected == Some(0)) {
+                    return Err(anyhow!("inconsistent SQLGetData length"));
+                }
+                out.try_reserve_exact(bytes / width)?;
+                out.extend_from_slice(part);
+                if cell.is_complete() {
+                    return Ok(true);
+                }
+                if part.is_empty() {
+                    return Err(anyhow!("SQLGetData made no progress"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dst_arrow")]
 fn fetch_piecewise_cell<TS, E>(
+    remaining: usize,
+    cancelled: &impl Fn() -> bool,
     row: &mut CursorRow<'_>,
     column: &mut OdbcColumn,
     ty: TS,
@@ -4946,7 +5388,13 @@ where
             let mut value = Vec::new();
             push_piecewise_bytes::<E>(
                 column,
-                row.get_text(column_number, &mut value)?,
+                read_chunked::<odbc_api::parameter::Text>(
+                    row,
+                    column_number,
+                    &mut value,
+                    remaining,
+                    cancelled,
+                )?,
                 value,
                 TS::source_name(),
                 TS::max_str_len_env(),
@@ -4956,8 +5404,14 @@ where
         }
         BufferDesc::WText { .. } => {
             let mut chars = Vec::new();
-            if row.get_wide_text(column_number, &mut chars)? {
-                let mut bytes = Vec::with_capacity(chars.len().saturating_mul(2));
+            if read_chunked::<odbc_api::parameter::WideText>(
+                row,
+                column_number,
+                &mut chars,
+                remaining / 3 * 2,
+                cancelled,
+            )? {
+                let mut bytes = Vec::with_capacity(chars.len() * 3);
                 decode_utf16_to_utf8::<E>(
                     &chars,
                     &mut bytes,
@@ -4992,7 +5446,13 @@ where
             let mut value = Vec::new();
             push_piecewise_bytes::<E>(
                 column,
-                row.get_binary(column_number, &mut value)?,
+                read_chunked::<odbc_api::parameter::Binary>(
+                    row,
+                    column_number,
+                    &mut value,
+                    remaining,
+                    cancelled,
+                )?,
                 value,
                 TS::source_name(),
                 TS::max_str_len_env(),
@@ -5135,53 +5595,6 @@ where
 }
 
 #[cfg(feature = "dst_arrow")]
-fn piecewise_fetch_partition<TS, E, Emit, Cancel>(
-    conn: &str,
-    query: &str,
-    names: &[String],
-    schema: &[TS],
-    batch_size: usize,
-    connection_limiter: Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-    pre_execution_queries: Option<&[String]>,
-    replace_invalid_utf16: bool,
-    replace_invalid_utf8: bool,
-    arrow_schema: Arc<Schema>,
-    emit_batch: Emit,
-    should_cancel: Cancel,
-) -> Result<(), E>
-where
-    TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
-    E: OdbcCoreError + Send,
-    Emit: FnMut(RecordBatch) -> Result<bool, E>,
-    Cancel: Fn() -> bool,
-{
-    if should_cancel() {
-        return Ok(());
-    }
-
-    let _connection_permit = connection_limiter.acquire();
-    let cursor = execute_query_with_pre_execution::<E>(
-        TS::source_name(),
-        conn,
-        query,
-        execution_options,
-        pre_execution_queries,
-    )?;
-    piecewise_fetch_cursor::<TS, E, Emit, Cancel>(
-        cursor,
-        names,
-        schema,
-        batch_size,
-        replace_invalid_utf16,
-        replace_invalid_utf8,
-        arrow_schema,
-        emit_batch,
-        should_cancel,
-    )
-}
-
-#[cfg(feature = "dst_arrow")]
 fn piecewise_fetch_cursor<TS, E, Emit, Cancel>(
     mut cursor: OdbcCursor,
     names: &[String],
@@ -5199,15 +5612,36 @@ where
     Emit: FnMut(RecordBatch) -> Result<bool, E>,
     Cancel: Fn() -> bool,
 {
+    let mut remaining = MAX_BATCH_BUFFER_BYTES;
     let mut columns = empty_owned_columns(schema.len());
+    let mut pending = empty_owned_columns(schema.len());
     let mut nrows = 0usize;
+    let mut flush = |columns: &[OdbcColumn], count| {
+        let batch = build_owned_record_batch::<TS, E>(
+            columns,
+            names,
+            schema,
+            count,
+            replace_invalid_utf8,
+            Arc::clone(&arrow_schema),
+        )?;
+        emit_batch(batch)
+    };
 
     while !should_cancel() {
         let Some(mut row) = cursor.next_row()? else {
             break;
         };
-        for (col_index, (&ty, column)) in schema.iter().zip(&mut columns).enumerate() {
+        // SQLGetData cannot rewind. Budget one pending row separately so its
+        // validity never depends on the size of the preceding rows.
+        let mut row_remaining = MAX_BATCH_BUFFER_BYTES;
+        for (col_index, (&ty, column)) in schema.iter().zip(&mut pending).enumerate() {
+            row_remaining = row_remaining
+                .checked_sub(32)
+                .ok_or_else(|| anyhow!("piecewise row exceeds budget"))?;
             fetch_piecewise_cell::<TS, E>(
+                row_remaining,
+                &should_cancel,
                 &mut row,
                 column,
                 ty,
@@ -5216,80 +5650,40 @@ where
                 nrows,
                 replace_invalid_utf16,
             )?;
+            if let Some(Some(bytes)) = column.bytes(0) {
+                row_remaining = row_remaining
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| anyhow!("piecewise row exceeds budget"))?;
+            }
         }
-        nrows += 1;
-
-        if nrows >= batch_size {
-            let record_batch = build_owned_record_batch::<TS, E>(
-                &columns,
-                names,
-                schema,
-                nrows,
-                replace_invalid_utf8,
-                Arc::clone(&arrow_schema),
-            )?;
-            if !emit_batch(record_batch)? {
+        let row_bytes = MAX_BATCH_BUFFER_BYTES - row_remaining;
+        if row_bytes > remaining {
+            if !flush(&columns, nrows)? {
                 return Ok(());
             }
+            remaining = MAX_BATCH_BUFFER_BYTES;
+            columns = empty_owned_columns(schema.len());
+            nrows = 0;
+        }
+        for (column, cell) in columns.iter_mut().zip(&mut pending) {
+            column.append_piecewise_row(cell)?;
+        }
+        remaining -= row_bytes;
+        nrows += 1;
+        if nrows >= batch_size || remaining <= MAX_BATCH_BUFFER_BYTES / 2 {
+            if !flush(&columns, nrows)? {
+                return Ok(());
+            }
+            remaining = MAX_BATCH_BUFFER_BYTES;
             columns = empty_owned_columns(schema.len());
             nrows = 0;
         }
     }
 
     if nrows > 0 && !should_cancel() {
-        let record_batch = build_owned_record_batch::<TS, E>(
-            &columns,
-            names,
-            schema,
-            nrows,
-            replace_invalid_utf8,
-            arrow_schema,
-        )?;
-        let _ = emit_batch(record_batch)?;
+        flush(&columns, nrows)?;
     }
-
     Ok(())
-}
-
-#[cfg(feature = "dst_arrow")]
-fn arrow_fetch_partition<TS, E>(
-    conn: &str,
-    query: &str,
-    names: &[String],
-    schema: &[TS],
-    column_buffer_max_lens: &[usize],
-    batch_size: usize,
-    connection_limiter: Arc<OdbcConnectionLimiter>,
-    execution_options: OdbcExecutionOptions,
-    pre_execution_queries: Option<&[String]>,
-    replace_invalid_utf16: bool,
-    replace_invalid_utf8: bool,
-    arrow_schema: Arc<Schema>,
-    destination: &ArrowDestination,
-) -> Result<(), E>
-where
-    TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
-    E: OdbcCoreError + Send,
-{
-    let _connection_permit = connection_limiter.acquire();
-    let cursor = execute_query_with_pre_execution::<E>(
-        TS::source_name(),
-        conn,
-        query,
-        execution_options,
-        pre_execution_queries,
-    )?;
-    arrow_fetch_cursor_to_destination::<TS, E>(
-        cursor,
-        names,
-        schema,
-        column_buffer_max_lens,
-        batch_size,
-        replace_invalid_utf16,
-        replace_invalid_utf8,
-        arrow_schema,
-        destination,
-    )
 }
 
 #[cfg(feature = "dst_arrow")]
@@ -5308,6 +5702,13 @@ where
     TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
     E: OdbcCoreError + Send,
 {
+    let batch_size = bounded_batch_size(
+        TS::source_name(),
+        schema,
+        column_buffer_max_lens,
+        names,
+        batch_size,
+    )?;
     let buffer = ColumnarAnyBuffer::try_from_descs(
         batch_size,
         schema
@@ -5317,7 +5718,7 @@ where
     )?;
     let mut cursor = cursor.bind_buffer(buffer)?;
 
-    while let Some(batch) = cursor.fetch()? {
+    while let Some(batch) = cursor.fetch_with_truncation_check(true)? {
         let record_batch = build_record_batch::<TS, E>(
             batch,
             names,
@@ -5338,10 +5739,9 @@ struct OdbcRecordBatchStreamPlan<TS, E> {
     conn: String,
     queries: Vec<String>,
     cancelled: Arc<AtomicBool>,
-    names: Arc<[String]>,
-    schema: Arc<[TS]>,
-    column_buffer_max_lens: Arc<[usize]>,
-    use_piecewise_lobs: bool,
+    max_str_len: usize,
+    lob_strategy: OdbcLobStrategy,
+    map_type: Box<dyn Fn(DataType, Nullability, &str) -> Result<TS, E> + Send + Sync>,
     batch_size: usize,
     connection_limiter: Arc<OdbcConnectionLimiter>,
     execution_options: OdbcExecutionOptions,
@@ -5386,14 +5786,6 @@ where
             plan: Some(plan),
         }
     }
-
-    fn join_finished_worker(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            if let Err(error) = worker.join() {
-                log::error!("ODBC Arrow stream worker panicked: {:?}", error);
-            }
-        }
-    }
 }
 
 #[cfg(feature = "dst_arrow")]
@@ -5426,28 +5818,41 @@ where
         };
 
         self.worker = Some(thread::spawn(move || {
-            let result = plan.queries.par_iter().try_for_each(|query| {
+            let fetch = |query: &String| {
                 if plan.cancelled.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                arrow_stream_fetch_partition::<TS, E>(
+                fetch_arrow_partition::<TS, E, _, _>(
                     &plan.conn,
                     query,
-                    &plan.names,
-                    &plan.schema,
-                    &plan.column_buffer_max_lens,
-                    plan.use_piecewise_lobs,
+                    plan.max_str_len,
+                    plan.lob_strategy,
+                    plan.map_type.as_ref(),
                     plan.batch_size,
                     Arc::clone(&plan.connection_limiter),
                     plan.execution_options,
-                    &plan.pre_execution_queries,
+                    Some(&plan.pre_execution_queries),
                     plan.replace_invalid_utf16,
                     plan.replace_invalid_utf8,
                     Arc::clone(&plan.arrow_schema),
-                    sender.clone(),
-                    Arc::clone(&plan.cancelled),
+                    |batch| Ok(send_stream_message(&sender, &plan.cancelled, Ok(batch))),
+                    || plan.cancelled.load(Ordering::Acquire),
                 )
-            });
+            };
+            // A backpressured reader must never occupy the shared Rayon pool.
+            let workers = plan
+                .queries
+                .len()
+                .min(plan.connection_limiter.max_connections);
+            let result = if workers <= 1 {
+                plan.queries.iter().try_for_each(fetch)
+            } else {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .map_err(|err| E::from(anyhow!(err)))
+                    .and_then(|pool| pool.install(|| plan.queries.par_iter().try_for_each(fetch)))
+            };
             if let Err(error) = result {
                 plan.cancelled.store(true, Ordering::Release);
                 let _ = sender.send(Err(ConnectorXError::Other(anyhow!(
@@ -5457,30 +5862,19 @@ where
         }));
     }
 
-    fn next_batch(&mut self) -> Option<RecordBatch> {
-        match self.next_batch_result() {
-            Ok(record_batch) => record_batch,
-            Err(error) => {
-                log::error!("ODBC Arrow stream worker failed: {}", error);
-                None
-            }
-        }
-    }
-
-    fn next_batch_result(&mut self) -> crate::errors::Result<Option<RecordBatch>> {
+    fn next_batch(&mut self) -> Option<crate::errors::OutResult<RecordBatch>> {
         if self.plan.is_some() {
             self.prepare();
         }
         match self.receiver.recv() {
-            Ok(Ok(record_batch)) => Ok(Some(record_batch)),
-            Ok(Err(error)) => {
-                self.cancelled.store(true, Ordering::Release);
-                Err(error)
-            }
-            Err(_) => {
-                self.join_finished_worker();
-                Ok(None)
-            }
+            Ok(result) => Some(result.map_err(Into::into)),
+            Err(_) => self
+                .worker
+                .take()
+                .and_then(|worker| worker.join().err())
+                .map(|_| {
+                    Err(ConnectorXError::Other(anyhow!("ODBC Arrow stream worker panicked")).into())
+                }),
         }
     }
 }
@@ -5488,7 +5882,7 @@ where
 #[cfg(feature = "dst_arrow")]
 fn stream_queue_capacity(max_connections: usize, partition_count: usize) -> usize {
     let active_connections = max_connections.min(partition_count.max(1)).max(1);
-    active_connections.saturating_mul(2).clamp(1, 64)
+    active_connections.saturating_mul(2).clamp(1, 4)
 }
 
 #[cfg(feature = "dst_arrow")]
@@ -5504,7 +5898,7 @@ pub(crate) fn odbc_record_batch_iter_impl<TS, E>(
     lob_strategy: OdbcLobStrategy,
     replace_invalid_utf16: bool,
     replace_invalid_utf8: bool,
-    map_type: impl Fn(DataType, Nullability, &str) -> Result<TS, E> + Send + Sync,
+    map_type: impl Fn(DataType, Nullability, &str) -> Result<TS, E> + Send + Sync + 'static,
 ) -> Result<OdbcRecordBatchIterator<TS, E>, E>
 where
     TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync + 'static,
@@ -5513,19 +5907,16 @@ where
     let metadata = fetch_metadata_with_data_types::<TS, E, _>(
         TS::source_name(),
         conn,
-        queries[0].as_ref(),
+        queries
+            .first()
+            .ok_or_else(|| anyhow!("ODBC stream requires at least one query"))?
+            .as_ref(),
         max_str_len,
         &connection_limiter,
         execution_options,
         pre_execution_queries,
-        map_type,
+        &map_type,
     )?;
-    let use_piecewise_lobs = uses_piecewise_lobs(
-        lob_strategy,
-        &metadata.schema,
-        &metadata.data_types,
-        max_str_len,
-    );
     let (_, record_schema) = odbc_arrow_schema(&metadata.names, &metadata.schema);
     let cancelled = Arc::new(AtomicBool::new(false));
 
@@ -5536,10 +5927,9 @@ where
             .map(|query| query.as_str().to_string())
             .collect(),
         cancelled,
-        names: Arc::from(metadata.names.clone().into_boxed_slice()),
-        schema: Arc::from(metadata.schema.into_boxed_slice()),
-        column_buffer_max_lens: Arc::from(metadata.column_buffer_max_lens.into_boxed_slice()),
-        use_piecewise_lobs,
+        max_str_len,
+        lob_strategy,
+        map_type: Box::new(map_type),
         batch_size,
         stream_queue_capacity: stream_queue_capacity(
             connection_limiter.max_connections,
@@ -5564,54 +5954,75 @@ where
 }
 
 #[cfg(feature = "dst_arrow")]
-fn arrow_stream_fetch_partition<TS, E>(
+fn fetch_arrow_partition<TS, E, Emit, Cancel>(
     conn: &str,
     query: &str,
-    names: &[String],
-    schema: &[TS],
-    column_buffer_max_lens: &[usize],
-    use_piecewise_lobs: bool,
+    max_str_len: usize,
+    lob_strategy: OdbcLobStrategy,
+    map_type: &dyn Fn(DataType, Nullability, &str) -> Result<TS, E>,
     batch_size: usize,
     connection_limiter: Arc<OdbcConnectionLimiter>,
     execution_options: OdbcExecutionOptions,
-    pre_execution_queries: &[String],
+    pre_execution_queries: Option<&[String]>,
     replace_invalid_utf16: bool,
     replace_invalid_utf8: bool,
     arrow_schema: Arc<Schema>,
-    sender: SyncSender<Result<RecordBatch, ConnectorXError>>,
-    cancelled: Arc<AtomicBool>,
+    mut emit: Emit,
+    cancelled: Cancel,
 ) -> Result<(), E>
 where
     TS: OdbcTypePolicy + OdbcArrowPolicy + Send + Sync,
     E: OdbcCoreError + Send,
+    Emit: FnMut(RecordBatch) -> Result<bool, E>,
+    Cancel: Fn() -> bool,
 {
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled() {
         return Ok(());
     }
-    if use_piecewise_lobs {
-        return piecewise_fetch_partition::<TS, E, _, _>(
-            conn,
-            query,
-            names,
-            schema,
-            batch_size,
-            connection_limiter,
-            execution_options,
-            Some(pre_execution_queries),
-            replace_invalid_utf16,
-            replace_invalid_utf8,
-            arrow_schema,
-            |record_batch| Ok(send_stream_message(&sender, &cancelled, Ok(record_batch))),
-            || cancelled.load(Ordering::Acquire),
-        );
-    }
     let _connection_permit = connection_limiter.acquire();
-    let cursor = execute_query_with_pre_execution::<E>(
+    if cancelled() {
+        return Ok(());
+    }
+    let mut cursor = execute_query_with_pre_execution::<E>(
         TS::source_name(),
         conn,
         query,
         execution_options,
-        Some(pre_execution_queries),
+        pre_execution_queries,
+    )?;
+    // Bind from this cursor. The first query establishes the output contract,
+    // but neither its maximum widths nor its LOB strategy apply to other SQL.
+    let metadata = fetch_metadata_from_cursor::<TS, E, _>(&mut cursor, max_str_len, map_type)?;
+    let schema = metadata.schema.as_slice();
+    if schema.len() != arrow_schema.fields().len()
+        || schema
+            .iter()
+            .zip(arrow_schema.fields())
+            .any(|(ty, field)| &ty.arrow_data_type() != field.data_type())
+    {
+        return Err(anyhow!("ODBC partition has incompatible Arrow column types").into());
+    }
+    let names = metadata.names.as_slice();
+    if uses_piecewise_lobs(lob_strategy, schema, &metadata.data_types, max_str_len) {
+        return piecewise_fetch_cursor::<TS, E, _, _>(
+            cursor,
+            names,
+            schema,
+            batch_size,
+            replace_invalid_utf16,
+            replace_invalid_utf8,
+            arrow_schema,
+            emit,
+            cancelled,
+        );
+    }
+    let column_buffer_max_lens = metadata.column_buffer_max_lens.as_slice();
+    let batch_size = bounded_batch_size(
+        TS::source_name(),
+        schema,
+        column_buffer_max_lens,
+        names,
+        batch_size,
     )?;
     let buffer = ColumnarAnyBuffer::try_from_descs(
         batch_size,
@@ -5622,11 +6033,11 @@ where
     )?;
     let mut cursor = cursor.bind_buffer(buffer)?;
 
-    while !cancelled.load(Ordering::Acquire) {
-        let Some(batch) = cursor.fetch()? else {
+    while !cancelled() {
+        let Some(batch) = cursor.fetch_with_truncation_check(true)? else {
             break;
         };
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled() {
             break;
         }
         let record_batch = build_record_batch::<TS, E>(
@@ -5637,7 +6048,7 @@ where
             replace_invalid_utf8,
             Arc::clone(&arrow_schema),
         )?;
-        if !send_stream_message(&sender, &cancelled, Ok(record_batch)) {
+        if !emit(record_batch)? {
             break;
         }
     }

@@ -54,93 +54,13 @@ psql -h localhost -U postgres -d tpch -c "\copy LINEITEM FROM '$YOUR_TPCH_DIR/tp
 psql -h localhost -U postgres -d tpch -c "CREATE INDEX lineitem_l_orderkey_idx ON LINEITEM USING btree (l_orderkey);"
 ```
 
-## ODBC Driver Comparison Benchmark
-
-Use `scripts/odbc_driver_comparison.py` for end-to-end Python comparisons
-between conventional ODBC DataFrame ingestion and ConnectorX. It compares
-pandas over `pyodbc`, optional pandas over SQLAlchemy, Polars over `pyodbc`,
-Polars over `arrow-odbc`, ConnectorX native routes, and ConnectorX generic
-`odbc://` routes where the required connection strings are configured.
-
-```bash
-scripts/odbc_driver_comparison.py \
-  --backend postgres \
-  --backend db2 \
-  --backend sybase \
-  --prepare-rows 100000 \
-  --rows 100000 \
-  --iterations 3 \
-  --warmups 1
-```
-
-The benchmark writes raw JSON, CSV, and a Markdown performance report under
-`target/odbc-driver-comparison/` by default. See `docs/benchmarks.md` for
-connection variables, TPC-H mode, custom workloads, and report guidance.
-
-For Db2 and other ODBC drivers where host libraries can skew or break results,
-run the Linux x86_64 containerized benchmark stack instead:
-
-```bash
-just odbc-driver-comparison-container-smoke
-just odbc-driver-comparison-container
-```
-
-This starts PostgreSQL, Sybase ASE, Db2, and a benchmark runner with unixODBC,
-psqlODBC, FreeTDS, and IBM's Db2 Community client libraries registered through
-`libdb2o.so` from a Db2 client instance. Containerized reports are written under
-`target/odbc-driver-comparison-container/`.
-
-## Sybase ODBC Microbenchmark
-
-The Sybase connector has a Criterion benchmark for the current ODBC implementation. It is intentionally keyed by backend name (`odbc_get_arrow`) so a future native TDS/CT-Lib backend can be added to the same `sybase` benchmark group and compared on the same query.
-
-```bash
-SYBASE_URL="sybase://sa:sybase@127.0.0.1:5000/tempdb?driver=%2Fpath%2Fto%2Flibtdsodbc.so" \
-SYBASE_BENCH_QUERY="select * from dbo.cx_sybase_test" \
-SYBASE_BENCH_ROWS=10000 \
-cargo bench -p connectorx --features "src_sybase dst_arrow" --bench sybase_odbc
-```
-
-Without `SYBASE_BENCH_QUERY`, the benchmark runs both the mixed default projection and a primitive-only projection (`odbc_get_arrow_primitives`) to track the typed ODBC buffer path independently.
-
-The ODBC path uses typed ODBC buffers for primitive Sybase columns and text buffers for decimal, date/time, text, and binary values. It also supports runtime fetch tuning through `SYBASE_BATCH_SIZE` and `SYBASE_MAX_STR_LEN`. Use those variables in benchmark runs when comparing batch sizes or maximum bound cell width.
-
-For Python benchmark runs, set `SYBASE_URL` and reuse the existing `TPCH_TABLE` environment variable:
-
-```bash
-SYBASE_URL="sybase://user:password@server:5000/database?driver=FreeTDS" \
-TPCH_TABLE=lineitem \
-poetry run pytest connectorx/tests/benchmarks.py --benchmark-json ../benchmark.json
-```
-
-## IBM Db2 ODBC Microbenchmark
-
-The Db2 connector has a Criterion benchmark for the current ODBC implementation so the mixed projection and primitive typed-buffer path can be tracked separately.
-
-```bash
-DB2_URL="db2://db2inst1:password@127.0.0.1:50000/testdb?driver=IBM%20DB2%20ODBC%20DRIVER" \
-DB2_BENCH_QUERY="select * from cx_db2_test" \
-DB2_BENCH_ROWS=10000 \
-cargo bench -p connectorx --features "src_db2 dst_arrow" --bench db2_odbc
-```
-
-Without `DB2_BENCH_QUERY`, the benchmark runs both the mixed default projection and a primitive-only projection (`odbc_get_arrow_primitives`) to track the typed ODBC buffer path independently.
-
-For Python benchmark runs, set `DB2_URL` and reuse the existing `TPCH_TABLE` environment variable:
-
-```bash
-DB2_URL="db2://user:password@server:50000/database?driver=IBM%20DB2%20ODBC%20DRIVER" \
-TPCH_TABLE=lineitem \
-poetry run pytest connectorx/tests/benchmarks.py --benchmark-json ../benchmark.json
-```
-
 ## Redshift: Upload TPC-H
 > Note: For Redshift, AWS has already hosted TPC-H data in public s3. We borrow the uploading script from [amazon-redshift-utils](https://github.com/awslabs/amazon-redshift-utils/blob/master/src/CloudDataWarehouseBenchmark/Cloud-DWB-Derived-from-TPCH/3TB/ddl.sql). We only modified `LINEITEM`'s sortkey from `(l_shipdate,l_orderkey)` to `(l_orderkey)`.
 
 1. Make the following changes in the COPY commands of `script/benchmarks/tpch-reshift.sql`:
 
    1. Change `credentials` accordingly from Redshift.
-   2. (Optional) Change TPC-H data size in `from` s3 string. Currently it is 10GB (equivilant to TPC-H scale factor 10). It can be change to 3TB.
+   2. (Optional) Change TPC-H data size in `from` s3 string. Currently it is 10GB (equivalent to TPC-H scale factor 10). It can be change to 3TB.
  
 2. Run modified `tpch-reshift.sql` for Redshift:
 ```
@@ -158,7 +78,7 @@ import connectorx as cx
 cx.read_sql("connection string", "SELECT * FROM lineitem", partition_on="l_orderkey", partition_num=4)
 ```
 
-Here are the baselines we compare againt:
+Here are the baselines we compare against:
 * Pandas
 * Modin
 * Dask

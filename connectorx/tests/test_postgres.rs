@@ -11,7 +11,9 @@ use arrow::{
 use chrono::naive::NaiveDate;
 use connectorx::{
     destinations::arrow::ArrowDestination,
+    partition::{partition, PartitionQuery},
     prelude::*,
+    source_router::parse_source,
     sources::{
         postgres::{
             rewrite_tls_args, BinaryProtocol, CSVProtocol, CursorProtocol, PostgresSource,
@@ -23,15 +25,30 @@ use connectorx::{
     transports::PostgresArrowTransport,
 };
 use postgres::NoTls;
+use std::convert::TryFrom;
 use url::Url;
 
 mod test_db;
+
+fn postgres_url_or_skip() -> Option<String> {
+    match std::panic::catch_unwind(test_db::postgres_url) {
+        Ok(url) => Some(url),
+        Err(_) => {
+            eprintln!(
+                "Skipping postgres test: unable to initialize postgres test environment. Ensure Docker is running or set POSTGRES_URL."
+            );
+            None
+        }
+    }
+}
 
 #[test]
 fn load_and_parse() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
     #[derive(Debug, PartialEq)]
     struct Row(i32, Option<i32>, Option<String>, Option<f64>, Option<bool>);
 
@@ -84,7 +101,9 @@ fn load_and_parse() {
 fn load_and_parse_csv() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
     #[derive(Debug, PartialEq)]
     struct Row(i32, Option<i32>, Option<String>, Option<f64>, Option<bool>);
 
@@ -139,7 +158,9 @@ fn load_and_parse_csv() {
 fn test_postgres_binary() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [
         CXQuery::naked("select * from test_table where test_int < 2"),
@@ -166,7 +187,9 @@ fn test_postgres_binary() {
 fn test_postgres_csv() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [
         CXQuery::naked("select * from test_table where test_int < 2"),
@@ -190,7 +213,9 @@ fn test_postgres_csv() {
 fn test_postgres_cursor() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [
         CXQuery::naked("select * from test_table where test_int < 2"),
@@ -214,7 +239,9 @@ fn test_postgres_cursor() {
 fn test_postgres_simple() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [
         CXQuery::naked("select * from test_table where test_int < 2"),
@@ -322,7 +349,9 @@ pub fn verify_arrow_results(result: Vec<RecordBatch>) {
 fn test_postgres_agg() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [CXQuery::naked(
         "SELECT test_bool, SUM(test_float) FROM test_table GROUP BY test_bool",
@@ -368,7 +397,9 @@ fn test_postgres_agg() {
 macro_rules! test_types {
     ($protocol: expr, $sql: expr, $P: ty, $verify: expr) => {
         let _ = env_logger::builder().is_test(true).try_init();
-        let dburl = test_db::postgres_url();
+        let Some(dburl) = postgres_url_or_skip() else {
+            return;
+        };
         let queries = [CXQuery::naked($sql)];
         let url = Url::parse(dburl.as_str()).unwrap();
         let (config, _tls) = rewrite_tls_args(&url).unwrap();
@@ -399,6 +430,183 @@ fn test_types_binary_postgres() {
 }
 
 #[test]
+fn test_range_types_binary_postgres() {
+    test_types!(
+        "binary",
+        "select test_int4range, test_int8range, test_numrange, test_tsrange, test_tstzrange, test_daterange from range_types ORDER BY id",
+        BinaryProtocol,
+        verify_range_type_results
+    );
+}
+
+const TSVECTOR_QUERY: &str = r#"
+    SELECT * FROM (VALUES
+        (1, $$'fat':2A,4 'rat':3B$$::tsvector),
+        (2, $$'fat' 'rat'$$::tsvector),
+        (3, ''::tsvector),
+        (4, NULL::tsvector),
+        (5, array_to_tsvector(ARRAY['a,b', 'a"b']))
+    ) AS documents(id, "search""vector") ORDER BY id
+"#;
+
+#[test]
+fn test_tsvector_binary_postgres() {
+    test_types!(
+        "binary",
+        TSVECTOR_QUERY,
+        BinaryProtocol,
+        verify_tsvector_results
+    );
+}
+
+#[test]
+fn test_tsvector_csv_postgres() {
+    test_types!("csv", TSVECTOR_QUERY, CSVProtocol, verify_tsvector_results);
+}
+
+#[test]
+fn test_tsvector_cursor_postgres() {
+    test_types!(
+        "cursor",
+        TSVECTOR_QUERY,
+        CursorProtocol,
+        verify_tsvector_results
+    );
+}
+
+#[test]
+fn test_tsvector_simple_postgres() {
+    test_types!(
+        "simple",
+        TSVECTOR_QUERY,
+        SimpleProtocol,
+        verify_tsvector_results
+    );
+}
+
+fn verify_tsvector_results(result: Vec<RecordBatch>, protocol: &str) {
+    assert_eq!(result.len(), 1);
+    let rb = &result[0];
+    assert_eq!(rb.num_columns(), 2);
+    assert_eq!(rb.schema().field(1).name(), "search\"vector");
+    assert_eq!(
+        rb.column(0).as_any().downcast_ref::<Int32Array>().unwrap(),
+        &Int32Array::from(vec![1, 2, 3, 4, 5])
+    );
+    let values = rb.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(
+        values.iter().collect::<Vec<_>>(),
+        vec![
+            Some("'fat':2A,4 'rat':3B"),
+            Some("'fat' 'rat'"),
+            if protocol == "csv" { None } else { Some("") },
+            None,
+            Some("'a\"b' 'a,b'"),
+        ]
+    );
+}
+
+pub fn verify_range_type_results(result: Vec<RecordBatch>, _protocol: &str) {
+    assert!(result.len() == 1);
+    let rb = &result[0];
+    assert!(rb.columns().len() == 6);
+    let as_vec = |idx: usize| {
+        rb.column(idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .map(|v| v.map(str::to_string))
+            .collect::<Vec<Option<String>>>()
+    };
+
+    // test_int4range (discrete: normalizes bounds, e.g. [1,10] -> [1,11))
+    assert_eq!(
+        as_vec(0),
+        vec![
+            Some("[1,11)"),
+            Some("[-5,5)"),
+            None,
+            Some("empty"),
+            Some("(,)"),
+        ]
+        .into_iter()
+        .map(|v| v.map(str::to_string))
+        .collect::<Vec<Option<String>>>()
+    );
+
+    // test_int8range (discrete: normalizes bounds, e.g. [100,1000] -> [100,1001))
+    assert_eq!(
+        as_vec(1),
+        vec![
+            Some("[100,1001)"),
+            Some("[-9223372036854775808,0)"),
+            None,
+            Some("empty"),
+            Some("(,)"),
+        ]
+        .into_iter()
+        .map(|v| v.map(str::to_string))
+        .collect::<Vec<Option<String>>>()
+    );
+
+    // test_numrange (continuous: preserves original bounds)
+    assert_eq!(
+        as_vec(2),
+        vec![
+            Some("[1.5,10.0)"),
+            Some("(-Infinity,100]"),
+            None,
+            Some("empty"),
+            Some("(,)"),
+        ]
+        .into_iter()
+        .map(|v| v.map(str::to_string))
+        .collect::<Vec<Option<String>>>()
+    );
+
+    // test_tsrange (continuous: preserves bounds, quotes values)
+    assert_eq!(
+        as_vec(3),
+        vec![
+            Some("[\"2020-01-01 00:00:00\",\"2020-12-31 23:59:59\")"),
+            Some("[\"2010-01-01 00:00:00\",\"2015-06-15 12:00:00\")"),
+            None,
+            Some("empty"),
+            Some("(,)"),
+        ]
+        .into_iter()
+        .map(|v| v.map(str::to_string))
+        .collect::<Vec<Option<String>>>()
+    );
+
+    // test_tstzrange (timezone-dependent, verify non-null structure)
+    let tstz_col = rb.column(4).as_any().downcast_ref::<StringArray>().unwrap();
+    assert!(tstz_col.is_null(2));
+    assert!(!tstz_col.is_null(0));
+    assert!(!tstz_col.is_null(1));
+    assert!(!tstz_col.is_null(3)); // empty
+    assert!(!tstz_col.is_null(4)); // unbounded
+    assert!(tstz_col.value(3) == "empty");
+    assert!(tstz_col.value(4) == "(,)");
+
+    // test_daterange (discrete: normalizes bounds)
+    assert_eq!(
+        as_vec(5),
+        vec![
+            Some("[2020-01-01,2021-01-01)"),
+            Some("[2010-01-01,2015-07-01)"),
+            None,
+            Some("empty"),
+            Some("(,)"),
+        ]
+        .into_iter()
+        .map(|v| v.map(str::to_string))
+        .collect::<Vec<Option<String>>>()
+    );
+}
+
+#[test]
 fn test_pgvector_types_binary_postgres() {
     test_types!(
         "binary",
@@ -419,6 +627,16 @@ fn test_types_csv_postgres() {
 }
 
 #[test]
+fn test_range_types_csv_postgres() {
+    test_types!(
+        "csv",
+        "select test_int4range, test_int8range, test_numrange, test_tsrange, test_tstzrange, test_daterange from range_types ORDER BY id",
+        CSVProtocol,
+        verify_range_type_results
+    );
+}
+
+#[test]
 fn test_types_cursor_postgres() {
     test_types!(
         "cursor",
@@ -429,12 +647,32 @@ fn test_types_cursor_postgres() {
 }
 
 #[test]
+fn test_range_types_cursor_postgres() {
+    test_types!(
+        "cursor",
+        "select test_int4range, test_int8range, test_numrange, test_tsrange, test_tstzrange, test_daterange from range_types ORDER BY id",
+        CursorProtocol,
+        verify_range_type_results
+    );
+}
+
+#[test]
 fn test_types_simple_postgres() {
     test_types!(
         "simple",
         "select test_bool,test_date,test_timestamp,test_timestamptz,test_int2,test_int4,test_int8,test_float4,test_float8,test_numeric,test_bpchar,test_char,test_varchar,test_uuid,test_time,test_bytea,test_f4array,test_f8array,test_narray,test_boolarray,test_i2array,test_i4array,test_i8array,test_citext,test_ltree,test_lquery,test_ltxtquery,test_varchararray,test_textarray,test_name,test_inet from test_types",
         SimpleProtocol,
         verify_arrow_type_results
+    );
+}
+
+#[test]
+fn test_range_types_simple_postgres() {
+    test_types!(
+        "simple",
+        "select test_int4range, test_int8range, test_numrange, test_tsrange, test_tstzrange, test_daterange from range_types ORDER BY id",
+        SimpleProtocol,
+        verify_range_type_results
     );
 }
 
@@ -1130,7 +1368,7 @@ fn verfiy_pgvector_results(result: Vec<RecordBatch>, _protocol: &str) {
         .downcast_ref::<LargeBinaryArray>()
         .unwrap();
     let binary_vector_value = binary_vector.value(0);
-    let expected = vec![170, 128];
+    let expected = [170, 128];
     for (i, val) in expected.iter().enumerate() {
         assert_eq!(binary_vector_value[i], *val);
     }
@@ -1148,7 +1386,7 @@ fn verfiy_pgvector_results(result: Vec<RecordBatch>, _protocol: &str) {
         .as_any()
         .downcast_ref::<Float32Array>()
         .unwrap();
-    let expected = vec![1.0, 0.0, 2.0, 0.0, 3.0];
+    let expected = [1.0, 0.0, 2.0, 0.0, 3.0];
     for (i, val) in expected.iter().enumerate() {
         assert_eq!(sparse_vector_value.value(i), *val);
     }
@@ -1159,7 +1397,9 @@ fn verfiy_pgvector_results(result: Vec<RecordBatch>, _protocol: &str) {
 fn test_postgres_pre_execution_queries() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [
         CXQuery::naked("SELECT CAST(name AS TEXT) AS name, CAST(setting AS INTEGER) AS setting FROM pg_settings WHERE name IN ('statement_timeout', 'idle_in_transaction_session_timeout') ORDER BY name"),
@@ -1201,7 +1441,9 @@ fn test_postgres_pre_execution_queries() {
 fn test_postgres_partitioned_pre_execution_queries() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dburl = test_db::postgres_url();
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
 
     let queries = [
         "SELECT CAST(name AS TEXT) AS name, CAST(setting AS INTEGER) AS setting FROM pg_settings WHERE name = 'statement_timeout'", 
@@ -1270,4 +1512,204 @@ fn build_decimal_array(vals: Vec<Option<i128>>) -> Decimal128Array {
     }
 
     builder.finish()
+}
+
+fn query_single_string(url: &str, query: &str) -> String {
+    let source_conn = SourceConn::try_from(url).unwrap();
+    let destination = get_arrow(&source_conn, None, &[CXQuery::naked(query)], None).unwrap();
+    let batches = destination.arrow().unwrap();
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0)
+        .to_string()
+}
+
+/// A value containing a space must survive the URL rewriting: serializing the query
+/// as `application/x-www-form-urlencoded` would turn the space into a literal `+`.
+#[test]
+fn url_param_with_space_reaches_the_server() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
+
+    let url = format!("{dburl}?application_name=cx%20e2e&cxprotocol=binary");
+    let application_name = query_single_string(
+        &url,
+        "SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+    );
+
+    assert_eq!(application_name, "cx e2e");
+}
+
+/// Session settings are passed as `options=-c name=value`, so the space between the
+/// `-c` flag and its argument has to reach the server intact.
+#[test]
+fn url_options_param_is_applied_by_the_server() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
+
+    let url = format!("{dburl}?options=-c%20statement_timeout%3D1234ms");
+    let statement_timeout =
+        query_single_string(&url, "SELECT current_setting('statement_timeout')");
+
+    assert_eq!(statement_timeout, "1234ms");
+}
+
+/// An option upstream rust-postgres does not know about is a configuration error,
+/// not a reason to panic.
+#[test]
+fn unknown_url_param_is_reported_as_an_error() {
+    let url = Url::parse("postgresql://user:pass@localhost:5432/db?not_a_pg_option=1").unwrap();
+
+    assert!(rewrite_tls_args(&url).is_err());
+}
+
+/// Connects directly, retrying while the test container restarts.
+fn connect_with_retry(dburl: &str) -> postgres::Client {
+    let mut attempts = 0;
+    loop {
+        match postgres::Client::connect(dburl, NoTls) {
+            Ok(client) => return client,
+            Err(e) if attempts < 60 => {
+                attempts += 1;
+                eprintln!("postgres not ready yet: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(e) => panic!("cannot connect to postgres: {e}"),
+        }
+    }
+}
+
+#[test]
+fn test_postgres_pre_execution_queries_all_connections() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
+
+    let mut client = connect_with_retry(&dburl);
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS cx_pre_exec CASCADE;
+             CREATE SCHEMA cx_pre_exec;
+             CREATE TABLE cx_pre_exec.only_here (id INT);
+             INSERT INTO cx_pre_exec.only_here VALUES (1), (2), (3), (4), (5), (6);",
+        )
+        .unwrap();
+
+    // Range lookup, metadata and partitions all need the pre-execution query to resolve
+    // `only_here`.
+    let pre_execution_queries = [String::from("SET search_path TO cx_pre_exec")];
+    let origin_query = String::from("select * from only_here");
+
+    let source_conn = parse_source(&dburl, None).unwrap();
+    let part = PartitionQuery::new(&origin_query, "id", None, None, 2)
+        .with_pre_execution_queries(Some(&pre_execution_queries));
+    let queries = partition(&part, &source_conn).unwrap();
+    assert_eq!(queries.len(), 2);
+
+    let url = Url::parse(dburl.as_str()).unwrap();
+    let (config, _tls) = rewrite_tls_args(&url).unwrap();
+    let builder = PostgresSource::<BinaryProtocol, NoTls>::new(config, NoTls, 2).unwrap();
+    let mut destination = ArrowDestination::new();
+    let mut dispatcher = Dispatcher::<_, _, PostgresArrowTransport<BinaryProtocol, NoTls>>::new(
+        builder,
+        &mut destination,
+        &queries,
+        Some(origin_query),
+    );
+    dispatcher.set_pre_execution_queries(Some(&pre_execution_queries));
+    dispatcher.run().expect("run dispatcher");
+
+    let nrows: usize = destination
+        .arrow()
+        .unwrap()
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum();
+    assert_eq!(nrows, 6);
+}
+
+#[test]
+fn test_postgres_pre_execution_queries_result_rows() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let Some(dburl) = postgres_url_or_skip() else {
+        return;
+    };
+
+    let mut client = connect_with_retry(&dburl);
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS cx_pre_exec_rows CASCADE;
+             CREATE SCHEMA cx_pre_exec_rows;
+             CREATE TABLE cx_pre_exec_rows.only_here (id INT);
+             INSERT INTO cx_pre_exec_rows.only_here VALUES (1), (2), (3);",
+        )
+        .unwrap();
+
+    // The row count connection must run the pre-execution queries too.
+    let pre_execution_queries = [String::from("SET search_path TO cx_pre_exec_rows")];
+    let url = Url::parse(dburl.as_str()).unwrap();
+    let (config, _tls) = rewrite_tls_args(&url).unwrap();
+    let mut source = PostgresSource::<BinaryProtocol, NoTls>::new(config, NoTls, 2).unwrap();
+    source.set_origin_query(Some(String::from("select * from only_here")));
+    source.set_pre_execution_queries(Some(&pre_execution_queries));
+    assert_eq!(source.result_rows().unwrap(), Some(3));
+}
+
+#[test]
+fn duplicate_names_in_postgres_text_rewrite() {
+    // Require a fixture before entering test_types, which otherwise allows a skip.
+    let _fixture = test_db::postgres_url();
+    let sql = "SELECT int4range(1, 2), int4range(3, 4), 7 AS x, 8 AS x, 'word'::tsvector AS x";
+    let verify = |rows: Vec<RecordBatch>, _: &str| {
+        assert_eq!(rows.len(), 1);
+        let batch = &rows[0];
+        assert_eq!(batch.num_rows(), 1);
+        let schema = batch.schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>(),
+            ["int4range", "int4range", "x", "x", "x"]
+        );
+        for (idx, expected) in [(0, "[1,2)"), (1, "[3,4)"), (4, "'word'")] {
+            assert_eq!(
+                batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+        }
+        for (idx, expected) in [(2, 7), (3, 8)] {
+            assert_eq!(
+                batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+        }
+    };
+    test_types!("binary", sql, BinaryProtocol, verify);
+    test_types!("cursor", sql, CursorProtocol, verify);
+    test_types!("csv", sql, CSVProtocol, verify);
+    test_types!("simple", sql, SimpleProtocol, verify);
 }

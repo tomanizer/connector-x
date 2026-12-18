@@ -1,15 +1,17 @@
 //! Source implementation for MySQL database.
 
+mod connection;
 mod errors;
 mod typesystem;
 
+pub use self::connection::build_opts;
 pub use self::errors::MySQLSourceError;
 use crate::constants::DB_BUFFER_SIZE;
 use crate::{
     data_order::DataOrder,
     errors::ConnectorXError,
     sources::{PartitionParser, Produce, Source, SourcePartition},
-    sql::{count_query, limit1_query, CXQuery},
+    sql::{count_query, limit0_query, CXQuery},
 };
 use anyhow::anyhow;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
@@ -18,12 +20,8 @@ use log::{debug, warn};
 use r2d2::{Pool, PooledConnection};
 use r2d2_mysql::{
     mysql::{
-        consts::{
-            ColumnFlags as MySQLColumnFlags, ColumnType as MySQLColumnType, UTF8MB4_GENERAL_CI,
-            UTF8_GENERAL_CI,
-        },
-        prelude::Queryable,
-        Binary, Opts, OptsBuilder, QueryResult, Row, Text,
+        prelude::{FromValue, Queryable},
+        Binary, Column, QueryResult, Row, Text,
     },
     MySqlConnectionManager,
 };
@@ -31,11 +29,14 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlparser::dialect::MySqlDialect;
 use std::marker::PhantomData;
+use std::sync::Arc;
 pub use typesystem::MySQLTypeSystem;
 
 type MysqlConn = PooledConnection<MySqlConnectionManager>;
 
+/// Marker type: fetch with the MySQL binary (prepared statement) protocol.
 pub enum BinaryProtocol {}
+/// Marker type: fetch with the MySQL text protocol.
 pub enum TextProtocol {}
 
 #[throws(MySQLSourceError)]
@@ -44,20 +45,76 @@ fn get_total_rows(conn: &mut MysqlConn, query: &CXQuery<String>) -> usize {
         .ok_or_else(|| anyhow!("mysql failed to get the count of query: {}", query))?
 }
 
+/// Check out a connection and run setup once per session.
+#[throws(MySQLSourceError)]
+fn pooled_conn(
+    pool: &Pool<MySqlConnectionManager>,
+    pre_execution_queries: &Option<Arc<[String]>>,
+) -> MysqlConn {
+    let mut conn = pool.get()?;
+    super::initialize_session(&mut conn, pre_execution_queries, |conn, sql| {
+        conn.query_drop(sql)
+    })?;
+    conn
+}
+
+/// Source that reads from MySQL. `P` selects the protocol.
 pub struct MySQLSource<P> {
     pool: Pool<MySqlConnectionManager>,
     origin_query: Option<String>,
     queries: Vec<CXQuery<String>>,
     names: Vec<String>,
     schema: Vec<MySQLTypeSystem>,
-    pre_execution_queries: Option<Vec<String>>,
+    pre_execution_queries: Option<Arc<[String]>>,
     _protocol: PhantomData<P>,
 }
 
+fn column_metadata(columns: &[Column]) -> (Vec<String>, Vec<MySQLTypeSystem>) {
+    columns
+        .iter()
+        .map(|col| {
+            (
+                col.name_str().to_string(),
+                MySQLTypeSystem::from((&col.column_type(), &col.flags(), col.character_set())),
+            )
+        })
+        .unzip()
+}
+
+/// Derive the schema by running each query with `LIMIT 0`. MySQL sends the
+/// column definitions even when the result set is empty, so no row is read.
+fn limit0_metadata(
+    conn: &mut MysqlConn,
+    queries: &[CXQuery<String>],
+) -> Result<(Vec<String>, Vec<MySQLTypeSystem>), MySQLSourceError> {
+    for (i, query) in queries.iter().enumerate() {
+        // assuming all the partition queries yield same schema
+        match conn.query_iter(limit0_query(query, &MySqlDialect {})?.as_str()) {
+            Ok(iter) => {
+                let (names, types) = column_metadata(iter.columns().as_ref());
+                if !names.is_empty() {
+                    return Ok((names, types));
+                }
+                debug!("no result columns for '{}', try next query", query);
+            }
+            Err(e) if i == queries.len() - 1 => {
+                // tried the last query but still get an error
+                debug!("cannot get metadata for '{}': {}", query, e);
+                return Err(e.into());
+            }
+            Err(e) => {
+                debug!("cannot get metadata for '{}', try next query: {}", query, e);
+            }
+        }
+    }
+    Err(anyhow!("cannot get metadata: no query returned a result set with columns").into())
+}
+
 impl<P> MySQLSource<P> {
+    /// Create a source with a pool of up to `nconn` connections.
     #[throws(MySQLSourceError)]
     pub fn new(conn: &str, nconn: usize) -> Self {
-        let manager = MySqlConnectionManager::new(OptsBuilder::from_opts(Opts::from_url(conn)?));
+        let manager = MySqlConnectionManager::new(build_opts(conn)?);
         let pool = r2d2::Pool::builder()
             .max_size(nconn as u32)
             .build(manager)?;
@@ -101,103 +158,28 @@ where
     }
 
     fn set_pre_execution_queries(&mut self, pre_execution_queries: Option<&[String]>) {
-        self.pre_execution_queries = pre_execution_queries.map(|s| s.to_vec());
+        self.pre_execution_queries = pre_execution_queries.map(Arc::from);
     }
 
     #[throws(MySQLSourceError)]
     fn fetch_metadata(&mut self) {
         assert!(!self.queries.is_empty());
 
-        let mut conn = self.pool.get()?;
-        let server_version_post_5_5_3 = conn.server_version() >= (5, 5, 3);
-
+        let mut conn = pooled_conn(&self.pool, &self.pre_execution_queries)?;
         let first_query = &self.queries[0];
 
-        match conn.prep(first_query) {
-            Ok(stmt) => {
-                let (names, types) = stmt
-                    .columns()
-                    .iter()
-                    .map(|col| {
-                        let col_name = col.name_str().to_string();
-                        let col_type = col.column_type();
-                        let col_flags = col.flags();
-                        let charset = col.character_set();
-                        let charset_is_utf8 = (server_version_post_5_5_3
-                            && charset == UTF8MB4_GENERAL_CI)
-                            || (!server_version_post_5_5_3 && charset == UTF8_GENERAL_CI);
-                        if charset_is_utf8
-                            && (col_type == MySQLColumnType::MYSQL_TYPE_LONG_BLOB
-                                || col_type == MySQLColumnType::MYSQL_TYPE_BLOB
-                                || col_type == MySQLColumnType::MYSQL_TYPE_MEDIUM_BLOB
-                                || col_type == MySQLColumnType::MYSQL_TYPE_TINY_BLOB)
-                        {
-                            return (
-                                col_name,
-                                MySQLTypeSystem::Char(
-                                    !col_flags.contains(MySQLColumnFlags::NOT_NULL_FLAG),
-                                ),
-                            );
-                        }
-                        let d = MySQLTypeSystem::from((&col_type, &col_flags));
-                        (col_name, d)
-                    })
-                    .unzip();
-                self.names = names;
-                self.schema = types;
-            }
+        let (names, types) = match conn.prep(first_query) {
+            Ok(stmt) => column_metadata(stmt.columns()),
             Err(e) => {
                 warn!(
-                    "mysql text prepared statement error: {:?}, switch to limit1 method",
+                    "mysql prepared statement error: {:?}, switch to limit 0 method",
                     e
                 );
-                for (i, query) in self.queries.iter().enumerate() {
-                    // assuming all the partition queries yield same schema
-                    match conn
-                        .query_first::<Row, _>(limit1_query(query, &MySqlDialect {})?.as_str())
-                    {
-                        Ok(Some(row)) => {
-                            let (names, types) = row
-                                .columns_ref()
-                                .iter()
-                                .map(|col| {
-                                    (
-                                        col.name_str().to_string(),
-                                        MySQLTypeSystem::from((&col.column_type(), &col.flags())),
-                                    )
-                                })
-                                .unzip();
-                            self.names = names;
-                            self.schema = types;
-                            return;
-                        }
-                        Ok(None) => {}
-                        Err(e) if i == self.queries.len() - 1 => {
-                            // tried the last query but still get an error
-                            debug!("cannot get metadata for '{}', try next query: {}", query, e);
-                            throw!(e)
-                        }
-                        Err(_) => {}
-                    }
-                }
-
-                // tried all queries but all get empty result set
-                let iter = conn.query_iter(self.queries[0].as_str())?;
-                let (names, types) = iter
-                    .columns()
-                    .as_ref()
-                    .iter()
-                    .map(|col| {
-                        (
-                            col.name_str().to_string(),
-                            MySQLTypeSystem::VarChar(false), // set all columns as string (align with pandas)
-                        )
-                    })
-                    .unzip();
-                self.names = names;
-                self.schema = types;
+                limit0_metadata(&mut conn, &self.queries)?
             }
-        }
+        };
+        self.names = names;
+        self.schema = types;
     }
 
     #[throws(MySQLSourceError)]
@@ -205,7 +187,7 @@ where
         match &self.origin_query {
             Some(q) => {
                 let cxq = CXQuery::Naked(q.clone());
-                let mut conn = self.pool.get()?;
+                let mut conn = pooled_conn(&self.pool, &self.pre_execution_queries)?;
                 let nrows = get_total_rows(&mut conn, &cxq)?;
                 Some(nrows)
             }
@@ -225,13 +207,7 @@ where
     fn partition(self) -> Vec<Self::Partition> {
         let mut ret = vec![];
         for query in self.queries {
-            let mut conn = self.pool.get()?;
-
-            if let Some(pre_queries) = &self.pre_execution_queries {
-                for pre_query in pre_queries {
-                    conn.query_drop(pre_query)?;
-                }
-            }
+            let conn = pooled_conn(&self.pool, &self.pre_execution_queries)?;
 
             ret.push(MySQLSourcePartition::new(conn, &query, &self.schema));
         }
@@ -239,6 +215,7 @@ where
     }
 }
 
+/// One partition of a [`MySQLSource`].
 pub struct MySQLSourcePartition<P> {
     conn: MysqlConn,
     query: CXQuery<String>,
@@ -249,6 +226,7 @@ pub struct MySQLSourcePartition<P> {
 }
 
 impl<P> MySQLSourcePartition<P> {
+    /// Create a partition that runs `query` on `conn`.
     pub fn new(conn: MysqlConn, query: &CXQuery<String>, schema: &[MySQLTypeSystem]) -> Self {
         Self {
             conn,
@@ -313,6 +291,34 @@ impl SourcePartition for MySQLSourcePartition<TextProtocol> {
     }
 }
 
+/// Takes the cell at `cidx` out of `row` and converts it to `T`.
+///
+/// `Row::take` panics inside mysql_common when the value has no representation
+/// in `T` (zero dates, TIME values outside a chrono `NaiveTime`, DECIMALs wider
+/// than rust_decimal, ...). Use `take_opt` instead and report the failure as an
+/// error naming the column (#476, #268).
+///
+/// `Produced` is the type named in that error: the column's Rust type, without
+/// the `Option` of nullable columns, as in the other sources.
+fn take_cell<T: FromValue, Produced>(
+    row: &mut Row,
+    ridx: usize,
+    cidx: usize,
+) -> Result<T, MySQLSourceError> {
+    match row.take_opt::<T, _>(cidx) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(e)) => Err(ConnectorXError::cannot_produce::<Produced>(Some(format!(
+            "column `{}` (index {}): {}",
+            row.columns_ref()[cidx].name_str(),
+            cidx,
+            e
+        )))
+        .into()),
+        None => Err(anyhow!("mysql cannot parse at position: ({}, {})", ridx, cidx).into()),
+    }
+}
+
+/// Row parser for the binary protocol.
 pub struct MySQLBinarySourceParser<'a> {
     iter: QueryResult<'a, 'a, 'a, Binary>,
     rowbuf: Vec<Row>,
@@ -323,6 +329,7 @@ pub struct MySQLBinarySourceParser<'a> {
 }
 
 impl<'a> MySQLBinarySourceParser<'a> {
+    /// Wrap a binary protocol result set.
     pub fn new(iter: QueryResult<'a, 'a, 'a, Binary>, schema: &[MySQLTypeSystem]) -> Self {
         Self {
             iter,
@@ -385,8 +392,7 @@ macro_rules! impl_produce_binary {
                 #[throws(MySQLSourceError)]
                 fn produce(&'r mut self) -> $t {
                     let (ridx, cidx) = self.next_loc()?;
-                    let res = self.rowbuf[ridx].take(cidx).ok_or_else(|| anyhow!("mysql cannot parse at position: ({}, {})", ridx, cidx))?;
-                    res
+                    take_cell::<$t, $t>(&mut self.rowbuf[ridx], ridx, cidx)?
                 }
             }
 
@@ -396,8 +402,7 @@ macro_rules! impl_produce_binary {
                 #[throws(MySQLSourceError)]
                 fn produce(&'r mut self) -> Option<$t> {
                     let (ridx, cidx) = self.next_loc()?;
-                    let res = self.rowbuf[ridx].take(cidx).ok_or_else(|| anyhow!("mysql cannot parse at position: ({}, {})", ridx, cidx))?;
-                    res
+                    take_cell::<Option<$t>, $t>(&mut self.rowbuf[ridx], ridx, cidx)?
                 }
             }
         )+
@@ -424,6 +429,7 @@ impl_produce_binary!(
     Value,
 );
 
+/// Row parser for the text protocol.
 pub struct MySQLTextSourceParser<'a> {
     iter: QueryResult<'a, 'a, 'a, Text>,
     rowbuf: Vec<Row>,
@@ -434,6 +440,7 @@ pub struct MySQLTextSourceParser<'a> {
 }
 
 impl<'a> MySQLTextSourceParser<'a> {
+    /// Wrap a text protocol result set.
     pub fn new(iter: QueryResult<'a, 'a, 'a, Text>, schema: &[MySQLTypeSystem]) -> Self {
         Self {
             iter,
@@ -494,8 +501,7 @@ macro_rules! impl_produce_text {
                 #[throws(MySQLSourceError)]
                 fn produce(&'r mut self) -> $t {
                     let (ridx, cidx) = self.next_loc()?;
-                    let res = self.rowbuf[ridx].take(cidx).ok_or_else(|| anyhow!("mysql cannot parse at position: ({}, {})", ridx, cidx))?;
-                    res
+                    take_cell::<$t, $t>(&mut self.rowbuf[ridx], ridx, cidx)?
                 }
             }
 
@@ -505,8 +511,7 @@ macro_rules! impl_produce_text {
                 #[throws(MySQLSourceError)]
                 fn produce(&'r mut self) -> Option<$t> {
                     let (ridx, cidx) = self.next_loc()?;
-                    let res = self.rowbuf[ridx].take(cidx).ok_or_else(|| anyhow!("mysql cannot parse at position: ({}, {})", ridx, cidx))?;
-                    res
+                    take_cell::<Option<$t>, $t>(&mut self.rowbuf[ridx], ridx, cidx)?
                 }
             }
         )+

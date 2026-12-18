@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pandas as pd
 from pandas.testing import assert_frame_equal
@@ -309,14 +311,14 @@ def test_empty_result(sqlite_db: str) -> None:
     df = read_sql(sqlite_db, query)
     expected = pd.DataFrame(
         data={
-            "test_int": pd.Series([], dtype="object"),
-            "test_nullint": pd.Series([], dtype="object"),
+            "test_int": pd.Series([], dtype="Int64"),
+            "test_nullint": pd.Series([], dtype="Int64"),
             "test_str": pd.Series([], dtype="object"),
-            "test_float": pd.Series([], dtype="object"),
-            "test_bool": pd.Series([], dtype="object"),
-            "test_date": pd.Series([], dtype="object"),
+            "test_float": pd.Series([], dtype="float64"),
+            "test_bool": pd.Series([], dtype="boolean"),
+            "test_date": pd.Series([], dtype="datetime64[us]"),
             "test_time": pd.Series([], dtype="object"),
-            "test_datetime": pd.Series([], dtype="object"),
+            "test_datetime": pd.Series([], dtype="datetime64[us]"),
         }
     )
     assert_frame_equal(df, expected, check_names=True)
@@ -327,14 +329,14 @@ def test_empty_result_on_partition(sqlite_db: str) -> None:
     df = read_sql(sqlite_db, query, partition_on="test_int", partition_num=3)
     expected = pd.DataFrame(
         data={
-            "test_int": pd.Series([], dtype="object"),
-            "test_nullint": pd.Series([], dtype="object"),
+            "test_int": pd.Series([], dtype="Int64"),
+            "test_nullint": pd.Series([], dtype="Int64"),
             "test_str": pd.Series([], dtype="object"),
-            "test_float": pd.Series([], dtype="object"),
-            "test_bool": pd.Series([], dtype="object"),
-            "test_date": pd.Series([], dtype="object"),
+            "test_float": pd.Series([], dtype="float64"),
+            "test_bool": pd.Series([], dtype="boolean"),
+            "test_date": pd.Series([], dtype="datetime64[us]"),
             "test_time": pd.Series([], dtype="object"),
-            "test_datetime": pd.Series([], dtype="object"),
+            "test_datetime": pd.Series([], dtype="datetime64[us]"),
         }
     )
     assert_frame_equal(df, expected, check_names=True)
@@ -384,3 +386,12 @@ def test_sqlite_cte(sqlite_db: str) -> None:
 
 def test_connection_url(sqlite_db: str) -> None:
     test_sqlite_cte(ConnectionUrl(sqlite_db))
+
+
+def test_sqlite_no_deprecation_warning(sqlite_db: str) -> None:
+    # pandas 3.1 deprecates make_block with a Pandas4Warning (a DeprecationWarning)
+    query = "SELECT test_int, test_nullint, test_str, test_float, test_bool, test_date FROM test_table"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        df = read_sql(sqlite_db, query)
+    assert df.shape == (6, 6)
