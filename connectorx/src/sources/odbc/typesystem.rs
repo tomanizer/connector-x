@@ -1,13 +1,9 @@
 use anyhow::Result;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use log::warn;
 use odbc_api::{DataType, Nullability};
 use rust_decimal::Decimal;
 
-use crate::{
-    constants::{DEFAULT_ARROW_DECIMAL_PRECISION, DEFAULT_ARROW_DECIMAL_SCALE},
-    sources::odbc_core::unknown_odbc_type_error,
-};
+use crate::{sources::odbc_core::decimal_metadata, sources::odbc_core::unknown_odbc_type_error};
 
 pub(crate) const ODBC_UNKNOWN_TYPE_FALLBACK_ENV: &str = "ODBC_TYPE_FALLBACK_TO_VARCHAR";
 
@@ -20,8 +16,6 @@ pub enum OdbcTypeSystem {
     Real(bool),
     Double(bool),
     /// `(nullable, precision, scale)` – precision and scale from the ODBC data-source.
-    /// Falls back to `DEFAULT_ARROW_DECIMAL_PRECISION` / `DEFAULT_ARROW_DECIMAL_SCALE`
-    /// when the driver reports values outside the valid Arrow Decimal128 range.
     Numeric(bool, u8, i8),
     /// Same as `Numeric`.
     Decimal(bool, u8, i8),
@@ -76,10 +70,12 @@ impl OdbcTypeSystem {
             DataType::Float { precision } if precision <= 24 => Real(nullable),
             DataType::Float { .. } | DataType::Double => Double(nullable),
             DataType::Numeric { precision, scale } => {
-                Numeric(nullable, decimal_precision(precision), decimal_scale(scale))
+                let (precision, scale) = decimal_metadata(precision, scale)?;
+                Numeric(nullable, precision, scale)
             }
             DataType::Decimal { precision, scale } => {
-                Decimal(nullable, decimal_precision(precision), decimal_scale(scale))
+                let (precision, scale) = decimal_metadata(precision, scale)?;
+                Decimal(nullable, precision, scale)
             }
             DataType::Bit => Bit(nullable),
             DataType::Char { .. } => Char(nullable),
@@ -92,6 +88,13 @@ impl OdbcTypeSystem {
             | DataType::Varbinary { .. }
             | DataType::LongVarbinary { .. } => Binary(nullable),
             DataType::Date => Date(nullable),
+            DataType::Time { precision } | DataType::Timestamp { precision }
+                if !(0..=6).contains(&precision) =>
+            {
+                return Err(anyhow::anyhow!(
+                    "unsupported temporal precision {precision} for microsecond output"
+                ));
+            }
             DataType::Time { .. } => Time(nullable),
             DataType::Timestamp { .. } => Timestamp(nullable),
             DataType::Unknown | DataType::Other { .. } if unknown_type_fallback_to_varchar => {
@@ -107,37 +110,6 @@ impl OdbcTypeSystem {
                 ));
             }
         })
-    }
-}
-
-/// Clamp an ODBC precision (`usize`) to a valid Arrow Decimal128 precision (`u8`).
-/// Falls back to `DEFAULT_ARROW_DECIMAL_PRECISION` for out-of-range values, and emits a
-/// `warn!` log so callers can diagnose unexpected driver metadata.
-pub(crate) fn decimal_precision(precision: usize) -> u8 {
-    if (1..=DEFAULT_ARROW_DECIMAL_PRECISION as usize).contains(&precision) {
-        precision as u8
-    } else {
-        warn!(
-            "ODBC decimal precision {precision} is outside Arrow Decimal128 range 1..={}; falling back to DEFAULT_ARROW_DECIMAL_PRECISION ({})",
-            DEFAULT_ARROW_DECIMAL_PRECISION,
-            DEFAULT_ARROW_DECIMAL_PRECISION
-        );
-        DEFAULT_ARROW_DECIMAL_PRECISION
-    }
-}
-
-/// Clamp an ODBC scale (`i16`) to a valid non-negative Arrow Decimal128 scale.
-/// Falls back to `DEFAULT_ARROW_DECIMAL_SCALE` for out-of-range values, and emits a
-/// `warn!` log so callers can diagnose unexpected driver metadata.
-pub(crate) fn decimal_scale(scale: i16) -> i8 {
-    if (0..=i8::MAX as i16).contains(&scale) {
-        scale as i8
-    } else {
-        warn!(
-            "ODBC decimal scale {scale} is outside non-negative i8 range; falling back to DEFAULT_ARROW_DECIMAL_SCALE ({})",
-            DEFAULT_ARROW_DECIMAL_SCALE
-        );
-        DEFAULT_ARROW_DECIMAL_SCALE
     }
 }
 

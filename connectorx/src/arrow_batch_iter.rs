@@ -1,13 +1,12 @@
-use crate::errors::{ConnectorXError, Result as ConnectorXResult};
+use crate::errors::OutResult;
 use crate::prelude::*;
-use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use itertools::Itertools;
 use log::debug;
 use rayon::prelude::*;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
+/// Set the number of threads in rayon's global thread pool. Panics if the global pool was already built.
 pub fn set_global_num_thread(num: usize) {
     rayon::ThreadPoolBuilder::new()
         .num_threads(num)
@@ -35,12 +34,13 @@ where
     dorder: DataOrder,
     src_schema: Vec<S::TypeSystem>,
     dst_schema: Vec<ArrowStreamTypeSystem>,
+    handle: Option<std::thread::JoinHandle<()>>,
     _phantom: PhantomData<TP>,
 }
 
-impl<'a, S, TP> ArrowBatchIter<S, TP>
+impl<S, TP> ArrowBatchIter<S, TP>
 where
-    S: Source + 'a,
+    S: Source,
     TP: Transport<
         TSS = S::TypeSystem,
         TSD = ArrowStreamTypeSystem,
@@ -48,6 +48,7 @@ where
         D = ArrowStreamDestination,
     >,
 {
+    /// Prepare the dispatcher for `queries` and return an iterator that has not started fetching yet.
     pub fn new(
         src: S,
         mut dst: ArrowStreamDestination,
@@ -64,18 +65,22 @@ where
             dorder,
             src_schema,
             dst_schema,
+            handle: None,
             _phantom: PhantomData,
         })
     }
 
-    fn run(&mut self) {
+    fn run(&mut self)
+    where
+        ConnectorXOutError: From<TP::Error>,
+    {
         let src_schema = self.src_schema.clone();
         let dst_schema = self.dst_schema.clone();
         let src_partitions = self.src_parts.take().unwrap();
         let dst_partitions = self.dst_parts.take().unwrap();
         let dorder = self.dorder;
 
-        std::thread::spawn(move || -> Result<(), TP::Error> {
+        self.handle = Some(std::thread::spawn(move || {
             let schemas: Vec<_> = src_schema
                 .iter()
                 .zip_eq(&dst_schema)
@@ -84,137 +89,143 @@ where
 
             debug!("Start writing");
             // parse and write
-            dst_partitions
+            //
+            // Each partition reports its own error through the record batch
+            // channel (see `ArrowPartitionWriter::send_error`), so the consumer
+            // learns about it without joining this thread. `Err(())` only tells
+            // rayon to stop scheduling the remaining partitions.
+            let _ = dst_partitions
                 .into_par_iter()
                 .zip_eq(src_partitions)
                 .enumerate()
-                .try_for_each(|(i, (mut dst, mut src))| -> Result<(), TP::Error> {
-                    let mut parser = src.parser()?;
+                .try_for_each(|(i, (mut dst, mut src))| -> Result<(), ()> {
+                    let mut parser = match src.parser() {
+                        Ok(parser) => parser,
+                        Err(e) => {
+                            dst.send_error(TP::Error::from(e).into());
+                            return Err(());
+                        }
+                    };
 
-                    match dorder {
-                        DataOrder::RowMajor => loop {
-                            let (n, is_last) = parser.fetch_next()?;
-                            dst.aquire_row(n)?;
-                            for _ in 0..n {
+                    let result = (|| -> Result<(), TP::Error> {
+                        match dorder {
+                            DataOrder::RowMajor => loop {
+                                let (n, is_last) = parser.fetch_next()?;
+                                dst.aquire_row(n)?;
+                                for _ in 0..n {
+                                    #[allow(clippy::needless_range_loop)]
+                                    for col in 0..dst.ncols() {
+                                        {
+                                            let (s1, s2) = schemas[col];
+                                            TP::process(s1, s2, &mut parser, &mut dst)?;
+                                        }
+                                    }
+                                }
+                                if is_last {
+                                    break;
+                                }
+                            },
+                            DataOrder::ColumnMajor => loop {
+                                let (n, is_last) = parser.fetch_next()?;
+                                dst.aquire_row(n)?;
                                 #[allow(clippy::needless_range_loop)]
                                 for col in 0..dst.ncols() {
-                                    {
-                                        let (s1, s2) = schemas[col];
-                                        TP::process(s1, s2, &mut parser, &mut dst)?;
+                                    for _ in 0..n {
+                                        {
+                                            let (s1, s2) = schemas[col];
+                                            TP::process(s1, s2, &mut parser, &mut dst)?;
+                                        }
                                     }
                                 }
-                            }
-                            if is_last {
-                                break;
-                            }
-                        },
-                        DataOrder::ColumnMajor => loop {
-                            let (n, is_last) = parser.fetch_next()?;
-                            dst.aquire_row(n)?;
-                            #[allow(clippy::needless_range_loop)]
-                            for col in 0..dst.ncols() {
-                                for _ in 0..n {
-                                    {
-                                        let (s1, s2) = schemas[col];
-                                        TP::process(s1, s2, &mut parser, &mut dst)?;
-                                    }
+                                if is_last {
+                                    break;
                                 }
-                            }
-                            if is_last {
-                                break;
-                            }
-                        },
-                    }
+                            },
+                        }
 
-                    debug!("Finalize partition {}", i);
-                    dst.finalize()?;
-                    debug!("Partition {} finished", i);
-                    Ok(())
-                })?;
+                        debug!("Finalize partition {}", i);
+                        dst.finalize()?;
+                        debug!("Partition {} finished", i);
+                        Ok(())
+                    })();
+
+                    match result {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            debug!("Partition {} failed: {:?}", i, e);
+                            // `parser` is still alive here on purpose; see
+                            // `ArrowPartitionWriter::send_error`.
+                            dst.send_error(e.into());
+                            Err(())
+                        }
+                    }
+                });
 
             debug!("Writing finished");
-
-            Ok(())
-        });
+        }));
     }
 }
 
-impl<'a, S, TP> Iterator for ArrowBatchIter<S, TP>
+impl<S, TP> Iterator for ArrowBatchIter<S, TP>
 where
-    S: Source + 'a,
+    S: Source,
     TP: Transport<
         TSS = S::TypeSystem,
         TSD = ArrowStreamTypeSystem,
         S = S,
         D = ArrowStreamDestination,
     >,
+    ConnectorXOutError: From<TP::Error>,
 {
-    type Item = RecordBatch;
+    type Item = OutResult<RecordBatch>;
+
+    /// Yields the next batch, or the first error raised by a partition.
+    ///
+    /// The error is returned as soon as the failing partition reports it,
+    /// without waiting for the producer to shut down. Calling `next` again
+    /// after an error joins the producer and returns `None`. That call blocks
+    /// until the other partitions have stopped at their next batch boundary
+    /// and every source has been torn down, which for MySQL includes draining
+    /// the rest of the result set.
+    ///
     /// NOTE: not thread safe
     fn next(&mut self) -> Option<Self::Item> {
-        self.dst.record_batch().ok().flatten()
+        match self.dst.record_batch() {
+            Some(msg) => Some(msg),
+            None => {
+                // On stream end we must join the producer;
+                // a detached handle would swallow producer panics
+                if let Some(handle) = self.handle.take() {
+                    if let Err(payload) = handle.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                None
+            }
+        }
     }
 }
 
+/// Object-safe interface over [`ArrowBatchIter`] for streaming Arrow record batches.
 pub trait RecordBatchIterator: Send {
+    /// Return an empty record batch carrying the result schema, together with the column names.
     fn get_schema(&self) -> (RecordBatch, &[String]);
+    /// Start fetching and writing the partitions in the background.
     fn prepare(&mut self);
-    fn next_batch(&mut self) -> Option<RecordBatch>;
-    fn next_batch_result(&mut self) -> ConnectorXResult<Option<RecordBatch>> {
-        Ok(self.next_batch())
-    }
+    /// See [`ArrowBatchIter::next`] for the error semantics.
+    fn next_batch(&mut self) -> Option<OutResult<RecordBatch>>;
 }
 
-pub struct ErrorRecordBatchIterator {
-    error: Option<ConnectorXError>,
-    names: Vec<String>,
-    schema: Arc<Schema>,
-}
-
-impl ErrorRecordBatchIterator {
-    pub fn new(error: ConnectorXError) -> Self {
-        Self {
-            error: Some(error),
-            names: Vec::new(),
-            schema: Arc::new(Schema::empty()),
-        }
-    }
-}
-
-impl RecordBatchIterator for ErrorRecordBatchIterator {
-    fn get_schema(&self) -> (RecordBatch, &[String]) {
-        (
-            RecordBatch::new_empty(Arc::clone(&self.schema)),
-            &self.names,
-        )
-    }
-
-    fn prepare(&mut self) {}
-
-    fn next_batch(&mut self) -> Option<RecordBatch> {
-        if let Some(error) = self.error.take() {
-            log::error!("Arrow record batch iterator failed: {}", error);
-        }
-        None
-    }
-
-    fn next_batch_result(&mut self) -> ConnectorXResult<Option<RecordBatch>> {
-        match self.error.take() {
-            Some(error) => Err(error),
-            None => Ok(None),
-        }
-    }
-}
-
-impl<'a, S, TP> RecordBatchIterator for ArrowBatchIter<S, TP>
+impl<S, TP> RecordBatchIterator for ArrowBatchIter<S, TP>
 where
-    S: Source + 'a,
+    S: Source,
     TP: Transport<
             TSS = S::TypeSystem,
             TSD = ArrowStreamTypeSystem,
             S = S,
             D = ArrowStreamDestination,
         > + std::marker::Send,
+    ConnectorXOutError: From<TP::Error>,
 {
     fn get_schema(&self) -> (RecordBatch, &[String]) {
         (self.dst.empty_batch(), self.dst.names())
@@ -224,7 +235,85 @@ where
         self.run();
     }
 
-    fn next_batch(&mut self) -> Option<RecordBatch> {
+    fn next_batch(&mut self) -> Option<OutResult<RecordBatch>> {
         self.next()
+    }
+}
+
+#[cfg(all(test, feature = "src_dummy"))]
+mod tests {
+    use super::*;
+    use crate::sources::dummy::{DummySource, DummyTypeSystem};
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+
+    // ArrowBatchIter needs `ConnectorXOutError: From<TP::Error>`; the library's
+    // dummy stream transport has its own error type, so define one here.
+    struct DummyStreamTransport;
+
+    impl_transport!(
+        name = DummyStreamTransport,
+        error = ConnectorXOutError,
+        systems = DummyTypeSystem => ArrowStreamTypeSystem,
+        route = DummySource => ArrowStreamDestination,
+        mappings = {
+            { I64[i64]       => Int64[i64]        | conversion auto }
+            { String[String] => LargeUtf8[String] | conversion auto }
+        }
+    );
+
+    fn iter(
+        nrows: &[usize],
+        batch_size: usize,
+    ) -> ArrowBatchIter<DummySource, DummyStreamTransport> {
+        let schema = [DummyTypeSystem::I64(false), DummyTypeSystem::String(true)];
+        let queries: Vec<CXQuery<String>> = nrows
+            .iter()
+            .map(|n| CXQuery::naked(format!("{n},2")))
+            .collect();
+        ArrowBatchIter::new(
+            DummySource::new(&["id", "name"], &schema),
+            ArrowStreamDestination::new_with_batch_size(batch_size),
+            None,
+            &queries,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn schema_is_known_before_any_batch() {
+        let it = iter(&[3], 2);
+        let (empty, names) = it.get_schema();
+        assert_eq!(names, &["id".to_string(), "name".to_string()]);
+        assert_eq!(empty.num_rows(), 0);
+        assert_eq!(empty.num_columns(), 2);
+    }
+
+    #[test]
+    fn streams_all_rows_in_batches_through_the_trait() {
+        let mut it: Box<dyn RecordBatchIterator> = Box::new(iter(&[5, 3], 2));
+        it.prepare();
+        let mut sizes = vec![];
+        let mut ids = vec![];
+        while let Some(batch) = it.next_batch() {
+            let batch = batch.unwrap();
+            sizes.push(batch.num_rows());
+            ids.extend_from_slice(batch.column(0).as_primitive::<Int64Type>().values());
+        }
+        // Returns None again once exhausted (the producer is already joined).
+        assert!(it.next_batch().is_none());
+
+        sizes.sort();
+        assert_eq!(sizes, vec![1, 1, 2, 2, 2]);
+        ids.sort();
+        assert_eq!(ids, vec![0, 0, 1, 1, 2, 2, 3, 4]);
+    }
+
+    #[test]
+    fn iterator_impl_yields_the_same_rows() {
+        let mut it = iter(&[4], 10);
+        it.prepare();
+        let total: usize = it.by_ref().map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(total, 4);
     }
 }

@@ -9,7 +9,7 @@ use pyo3::pyclass;
 use pyo3::{prelude::*, IntoPyObjectExt};
 use pyo3::{PyAny, Python};
 use std::convert::TryFrom;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Python-exposed RecordBatch wrapper
 #[pyclass]
@@ -17,7 +17,7 @@ pub struct PyRecordBatch(Option<RecordBatch>);
 
 /// Python-exposed iterator over RecordBatches
 #[pyclass(module = "connectorx")]
-pub struct PyRecordBatchIterator(Box<dyn RecordBatchIterator + Send + Sync>);
+pub struct PyRecordBatchIterator(Mutex<Box<dyn RecordBatchIterator>>);
 
 #[pymethods]
 impl PyRecordBatch {
@@ -48,13 +48,15 @@ impl PyRecordBatch {
 impl PyRecordBatchIterator {
     #[throws(ConnectorXPythonError)]
     fn schema_ptr<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
-        let (rb, _) = self.0.get_schema();
-        let ptrs = py.detach(
-            || -> Result<(Vec<String>, Vec<Vec<(uintptr_t, uintptr_t)>>), ConnectorXPythonError> {
-                let rbs = vec![rb];
-                Ok(to_ptrs(rbs))
-            },
-        )?;
+        let (rb, _) = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("stream reader failed"))?
+            .get_schema();
+        let ptrs = py.detach(|| -> Result<HeadersAndPtrs, ConnectorXPythonError> {
+            let rbs = vec![rb];
+            Ok(to_ptrs(rbs))
+        })?;
         let obj: Py<PyAny> = ptrs.into_py_any(py)?;
         obj.into_bound(py)
     }
@@ -66,17 +68,17 @@ impl PyRecordBatchIterator {
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
     ) -> PyResult<Option<Py<PyRecordBatch>>> {
-        match slf
+        let iter = slf
             .0
-            .next_batch_result()
-            .map_err(ConnectorXPythonError::from)?
-        {
-            Some(rb) => {
+            .get_mut()
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("stream reader failed"))?;
+        match py.detach(|| iter.next_batch()) {
+            Some(Ok(rb)) => {
                 let wrapped = PyRecordBatch(Some(rb));
                 let py_obj = Py::new(py, wrapped)?;
                 Ok(Some(py_obj))
             }
-
+            Some(Err(e)) => Err(ConnectorXPythonError::from(e).into()),
             None => Ok(None),
         }
     }
@@ -90,13 +92,11 @@ pub fn write_arrow<'py>(
     queries: &[CXQuery<String>],
     pre_execution_queries: Option<&[String]>,
 ) -> Bound<'py, PyAny> {
-    let ptrs = py.detach(
-        || -> Result<(Vec<String>, Vec<Vec<(uintptr_t, uintptr_t)>>), ConnectorXPythonError> {
-            let destination = get_arrow(source_conn, origin_query, queries, pre_execution_queries)?;
-            let rbs = destination.arrow()?;
-            Ok(to_ptrs(rbs))
-        },
-    )?;
+    let ptrs = py.detach(|| -> Result<HeadersAndPtrs, ConnectorXPythonError> {
+        let destination = get_arrow(source_conn, origin_query, queries, pre_execution_queries)?;
+        let rbs = destination.arrow()?;
+        Ok(to_ptrs(rbs))
+    })?;
     let obj: Py<PyAny> = ptrs.into_py_any(py)?;
     obj.into_bound(py)
 }
@@ -110,7 +110,7 @@ pub fn get_arrow_rb_iter<'py>(
     pre_execution_queries: Option<&[String]>,
     batch_size: usize,
 ) -> Bound<'py, PyAny> {
-    let mut arrow_iter: Box<dyn RecordBatchIterator> = new_record_batch_iter_result(
+    let mut arrow_iter: Box<dyn RecordBatchIterator> = new_record_batch_iter(
         source_conn,
         origin_query,
         queries,
@@ -119,12 +119,8 @@ pub fn get_arrow_rb_iter<'py>(
     )?;
 
     arrow_iter.prepare();
-    let py_rb_iter = PyRecordBatchIterator(unsafe {
-        std::mem::transmute::<
-            Box<dyn RecordBatchIterator>,
-            Box<dyn RecordBatchIterator + Send + Sync>,
-        >(arrow_iter)
-    });
+    // A receiver can move between threads, but cannot be shared concurrently.
+    let py_rb_iter = PyRecordBatchIterator(Mutex::new(arrow_iter));
 
     let obj: Py<PyAny> = py_rb_iter.into_py_any(py)?;
     obj.into_bound(py)
@@ -133,9 +129,12 @@ pub fn get_arrow_rb_iter<'py>(
 pub fn to_ptrs_rb(rb: RecordBatch) -> Vec<(uintptr_t, uintptr_t)> {
     let mut cols = vec![];
 
-    for array in rb.columns().into_iter() {
+    for array in rb.columns().iter() {
         let data = array.to_data();
         let array_ptr = Arc::new(arrow::ffi::FFI_ArrowArray::new(&data));
+        // The Arc is only a heap allocation whose raw pointer is handed to
+        // pyarrow (`_import_from_c`); it is never shared across threads.
+        #[allow(clippy::arc_with_non_send_sync)]
         let schema_ptr = Arc::new(
             arrow::ffi::FFI_ArrowSchema::try_from(data.data_type()).expect("export schema c"),
         );
@@ -148,7 +147,10 @@ pub fn to_ptrs_rb(rb: RecordBatch) -> Vec<(uintptr_t, uintptr_t)> {
     cols
 }
 
-pub fn to_ptrs(rbs: Vec<RecordBatch>) -> (Vec<String>, Vec<Vec<(uintptr_t, uintptr_t)>>) {
+/// Column names, and per record batch the (array, schema) FFI pointers of each column.
+pub type HeadersAndPtrs = (Vec<String>, Vec<Vec<(uintptr_t, uintptr_t)>>);
+
+pub fn to_ptrs(rbs: Vec<RecordBatch>) -> HeadersAndPtrs {
     if rbs.is_empty() {
         return (vec![], vec![]);
     }

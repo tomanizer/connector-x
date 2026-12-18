@@ -15,7 +15,14 @@ maintenance cost. The decision comes after M2.
 - To assess value, use the [M2 evaluation protocol](evaluation.md).
   [Decisions](decisions.md) record the governing choices.
 
-## Scope and evidence as of 17 December 2026
+## M1 qualification and the M0 baseline
+
+Read the [M1 qualification record](m1.md) for the tested revisions,
+environment, limits and temporary advisory exceptions. The M1 fixtures
+were authorised for disposable hosted Linux runners on 18 December.
+Approval to merge into main is a separate decision.
+
+The following table describes **historical M0 behavior** before the ports.
 
 | Route | Runtime and evidence | Limits |
 | --- | --- | --- |
@@ -44,8 +51,8 @@ Use controlled fixtures before relying on a query. See
    reads can switch the whole query to owned cells via SQLGetData.
 3. Table reads accumulate batches. Streams use parallel producers, a per-read
    connection limiter, a bounded synchronous channel and a cancellation flag.
-   The queue holds up to twice the active connection count, capped at 64
-   batches. Driver widths and in-flight buffers can still dominate memory.
+   The queue holds up to twice the active connection count, capped at four
+   batches in M1 staging. Driver widths and in-flight buffers can still dominate memory.
 4. The Python extension exports Arrow data. `arrow_stream` gives a PyArrow
    RecordBatchReader. `arrow` returns a table. Polars and pandas consume
    materialized Arrow on these routes, including default pandas reads.

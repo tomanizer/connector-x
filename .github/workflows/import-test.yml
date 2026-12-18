@@ -17,32 +17,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        os: [ubuntu-latest, macos-15-intel, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Setup python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-          architecture: x64
 
       - name: Check which python we use
-        run: which python
-
-      - name: Install ODBC runtime dependencies
-        shell: bash
         run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            sudo apt-get update
-            sudo apt-get install -y unixodbc
-          elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            brew install unixodbc
-          else
-            echo "Windows provides the ODBC Driver Manager through odbc32.dll."
-          fi
+          echo $(which python)
 
       - name: Install ConnectorX - POSIX
         if: ${{ matrix.os != 'windows-latest' }}
@@ -59,7 +46,6 @@ jobs:
 
       - name: Install ConnectorX - Windows
         if: ${{ matrix.os == 'windows-latest' }}
-        shell: pwsh
         run: |
           pip install numpy importlib-metadata
 
@@ -71,16 +57,28 @@ jobs:
           }
 
       - name: Import
-        shell: bash
-        run: |
-          python -c "from connectorx import read_sql"
-          python scripts/odbc_runtime_smoke.py \
-            --json "odbc-runtime-${{ matrix.os }}-${{ matrix.python-version }}.json" \
-            --summary "$GITHUB_STEP_SUMMARY"
+        run: python -c "from connectorx import read_sql"
 
-      - uses: actions/upload-artifact@v7
-        if: always()
+  databricks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
         with:
-          name: "import-test-odbc-runtime-${{ matrix.os }}-${{ matrix.python-version }}"
-          path: "odbc-runtime-${{ matrix.os }}-${{ matrix.python-version }}.json"
-          if-no-files-found: warn
+          python-version: "3.12"
+
+      - name: Download wheel
+        env:
+          INDEX_URL: ${{ inputs.indexUrl }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          requirement=connectorx
+          if [[ -n "$VERSION" ]]; then
+            requirement="connectorx==$VERSION"
+          fi
+          pip download --only-binary=:all: --no-deps \
+            --index-url "$INDEX_URL" --dest wheels "$requirement"
+
+      - name: Check wheel in Databricks 16.4
+        run: bash scripts/check-databricks-wheel.sh wheels/*.whl

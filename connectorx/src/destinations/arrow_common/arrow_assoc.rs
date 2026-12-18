@@ -1,22 +1,25 @@
+use super::ArrowTypeSystem;
 use super::{
     errors::{ArrowDestinationError, Result},
     typesystem::{DateTimeWrapperMicro, NaiveDateTimeWrapperMicro, NaiveTimeWrapperMicro},
-    ArrowTypeSystem,
+    DATETIME_OUT_OF_RANGE,
 };
-use crate::constants::{DEFAULT_ARROW_DECIMAL, DEFAULT_ARROW_DECIMAL_SCALE, SECONDS_IN_DAY};
-use crate::utils::decimal_to_i128;
+use crate::{
+    constants::{DEFAULT_ARROW_DECIMAL, DEFAULT_ARROW_DECIMAL_SCALE, SECONDS_IN_DAY},
+    utils::decimal_to_i128,
+};
 use arrow::array::{
     ArrayBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder, Float64Builder,
-    Int16Builder, Int32Builder, Int64Builder, LargeBinaryBuilder, LargeListBuilder,
-    LargeStringBuilder, Time64MicrosecondBuilder, Time64NanosecondBuilder,
-    TimestampMicrosecondBuilder, TimestampNanosecondBuilder, UInt16Builder, UInt32Builder,
-    UInt64Builder,
+    Int16Builder, Int32Builder, Int64Builder, Int8Builder, LargeBinaryBuilder, LargeListBuilder,
+    StringBuilder, Time64MicrosecondBuilder, Time64NanosecondBuilder, TimestampMicrosecondBuilder,
+    TimestampNanosecondBuilder, UInt16Builder, UInt32Builder, UInt64Builder, UInt8Builder,
 };
 use arrow::datatypes::Field;
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use fehler::throws;
 use rust_decimal::Decimal;
+
 /// Associate arrow builder with native type
 pub trait ArrowAssoc {
     type Builder: ArrayBuilder + Send;
@@ -36,15 +39,30 @@ pub trait ArrowAssoc {
     fn field(header: &str) -> Field;
 }
 
-fn decimal_scale(dt: ArrowTypeSystem) -> Result<u32> {
-    match dt {
-        ArrowTypeSystem::Decimal128(_, _, scale) if scale >= 0 => Ok(scale as u32),
-        ArrowTypeSystem::Decimal128(_, _, scale) => {
-            Err(anyhow::anyhow!("negative Arrow decimal scale {scale}").into())
-        }
-        ArrowTypeSystem::Decimal(_) => Ok(DEFAULT_ARROW_DECIMAL_SCALE as u32),
-        _ => Err(anyhow::anyhow!("decimal scale requested for non-decimal type {dt:?}").into()),
+fn decimal_mantissa(value: Decimal, dt: ArrowTypeSystem) -> Result<i128> {
+    let ArrowTypeSystem::Decimal128(_, precision, scale) = dt else {
+        return Ok(decimal_to_i128(value, DEFAULT_ARROW_DECIMAL_SCALE as u32)?);
+    };
+    if precision == 0 || precision > 38 || scale < 0 || scale as u8 > precision {
+        return Err(anyhow::anyhow!("unsupported decimal metadata").into());
     }
+    let mut n = value.mantissa();
+    let scale = scale as u32;
+    if scale >= value.scale() {
+        n = n
+            .checked_mul(10_i128.pow(scale - value.scale()))
+            .ok_or_else(|| anyhow::anyhow!("decimal overflow"))?;
+    } else {
+        let divisor = 10_i128.pow(value.scale() - scale);
+        if n % divisor != 0 {
+            return Err(anyhow::anyhow!("inexact decimal rescale").into());
+        }
+        n /= divisor;
+    }
+    if n.unsigned_abs() >= 10_u128.pow(precision.into()) {
+        return Err(anyhow::anyhow!("decimal exceeds precision").into());
+    }
+    Ok(n)
 }
 
 macro_rules! impl_arrow_assoc {
@@ -85,9 +103,11 @@ macro_rules! impl_arrow_assoc {
     };
 }
 
+impl_arrow_assoc!(u8, ArrowDataType::UInt8, UInt8Builder);
 impl_arrow_assoc!(u16, ArrowDataType::UInt16, UInt16Builder);
 impl_arrow_assoc!(u32, ArrowDataType::UInt32, UInt32Builder);
 impl_arrow_assoc!(u64, ArrowDataType::UInt64, UInt64Builder);
+impl_arrow_assoc!(i8, ArrowDataType::Int8, Int8Builder);
 impl_arrow_assoc!(i16, ArrowDataType::Int16, Int16Builder);
 impl_arrow_assoc!(i32, ArrowDataType::Int32, Int32Builder);
 impl_arrow_assoc!(i64, ArrowDataType::Int64, Int64Builder);
@@ -112,7 +132,7 @@ impl ArrowAssoc for Decimal {
         value: Self,
         dt: ArrowTypeSystem,
     ) -> Result<()> {
-        builder.append_value(decimal_to_i128(value, decimal_scale(dt)?)?);
+        builder.append_value(decimal_mantissa(value, dt)?);
         Ok(())
     }
 
@@ -145,7 +165,7 @@ impl ArrowAssoc for Option<Decimal> {
         dt: ArrowTypeSystem,
     ) -> Result<()> {
         match value {
-            Some(v) => builder.append_option(Some(decimal_to_i128(v, decimal_scale(dt)?)?)),
+            Some(v) => builder.append_option(Some(decimal_mantissa(v, dt)?)),
             None => builder.append_null(),
         }
         Ok(())
@@ -157,10 +177,10 @@ impl ArrowAssoc for Option<Decimal> {
 }
 
 impl ArrowAssoc for &str {
-    type Builder = LargeStringBuilder;
+    type Builder = StringBuilder;
 
     fn builder(nrows: usize) -> Self::Builder {
-        LargeStringBuilder::with_capacity(nrows, nrows * 8)
+        StringBuilder::with_capacity(1024, nrows)
     }
 
     #[throws(ArrowDestinationError)]
@@ -169,15 +189,15 @@ impl ArrowAssoc for &str {
     }
 
     fn field(header: &str) -> Field {
-        Field::new(header, ArrowDataType::LargeUtf8, false)
+        Field::new(header, ArrowDataType::Utf8, false)
     }
 }
 
 impl ArrowAssoc for Option<&str> {
-    type Builder = LargeStringBuilder;
+    type Builder = StringBuilder;
 
     fn builder(nrows: usize) -> Self::Builder {
-        LargeStringBuilder::with_capacity(nrows, nrows * 8)
+        StringBuilder::with_capacity(1024, nrows)
     }
 
     #[throws(ArrowDestinationError)]
@@ -189,15 +209,15 @@ impl ArrowAssoc for Option<&str> {
     }
 
     fn field(header: &str) -> Field {
-        Field::new(header, ArrowDataType::LargeUtf8, true)
+        Field::new(header, ArrowDataType::Utf8, true)
     }
 }
 
 impl ArrowAssoc for String {
-    type Builder = LargeStringBuilder;
+    type Builder = StringBuilder;
 
     fn builder(nrows: usize) -> Self::Builder {
-        LargeStringBuilder::with_capacity(nrows, nrows * 8)
+        StringBuilder::with_capacity(1024, nrows)
     }
 
     #[throws(ArrowDestinationError)]
@@ -206,15 +226,15 @@ impl ArrowAssoc for String {
     }
 
     fn field(header: &str) -> Field {
-        Field::new(header, ArrowDataType::LargeUtf8, false)
+        Field::new(header, ArrowDataType::Utf8, false)
     }
 }
 
 impl ArrowAssoc for Option<String> {
-    type Builder = LargeStringBuilder;
+    type Builder = StringBuilder;
 
     fn builder(nrows: usize) -> Self::Builder {
-        LargeStringBuilder::with_capacity(nrows, nrows * 8)
+        StringBuilder::with_capacity(1024, nrows)
     }
 
     #[throws(ArrowDestinationError)]
@@ -226,8 +246,12 @@ impl ArrowAssoc for Option<String> {
     }
 
     fn field(header: &str) -> Field {
-        Field::new(header, ArrowDataType::LargeUtf8, true)
+        Field::new(header, ArrowDataType::Utf8, true)
     }
+}
+
+fn utc_nanos(value: DateTime<Utc>, message: &str) -> i64 {
+    value.timestamp_nanos_opt().expect(message)
 }
 
 impl ArrowAssoc for DateTime<Utc> {
@@ -239,11 +263,7 @@ impl ArrowAssoc for DateTime<Utc> {
 
     #[throws(ArrowDestinationError)]
     fn append(builder: &mut Self::Builder, value: DateTime<Utc>) {
-        builder.append_value(
-            value
-                .timestamp_nanos_opt()
-                .unwrap_or_else(|| panic!("out of range DateTime")),
-        )
+        builder.append_value(utc_nanos(value, DATETIME_OUT_OF_RANGE))
     }
 
     fn field(header: &str) -> Field {
@@ -264,10 +284,7 @@ impl ArrowAssoc for Option<DateTime<Utc>> {
 
     #[throws(ArrowDestinationError)]
     fn append(builder: &mut Self::Builder, value: Option<DateTime<Utc>>) {
-        builder.append_option(value.map(|x| {
-            x.timestamp_nanos_opt()
-                .unwrap_or_else(|| panic!("out of range DateTime"))
-        }))
+        builder.append_option(value.map(|t| utc_nanos(t, DATETIME_OUT_OF_RANGE)))
     }
 
     fn field(header: &str) -> Field {
@@ -418,10 +435,7 @@ impl ArrowAssoc for Option<NaiveDateTimeWrapperMicro> {
     }
 
     fn append(builder: &mut Self::Builder, value: Option<NaiveDateTimeWrapperMicro>) -> Result<()> {
-        builder.append_option(match value {
-            Some(v) => Some(v.0.and_utc().timestamp_micros()),
-            None => None,
-        });
+        builder.append_option(value.map(|v| v.0.and_utc().timestamp_micros()));
         Ok(())
     }
 
@@ -649,9 +663,12 @@ impl ArrowAssoc for Vec<Option<Decimal>> {
     fn field(header: &str) -> Field {
         Field::new(
             header,
+            // The items are Option<Decimal>, and the builder always makes
+            // nullable items, so the item field must be nullable too or
+            // RecordBatch::try_new rejects the column.
             ArrowDataType::LargeList(std::sync::Arc::new(Field::new_list_field(
                 DEFAULT_ARROW_DECIMAL,
-                false,
+                true,
             ))),
             false,
         )
@@ -705,11 +722,7 @@ macro_rules! impl_arrow_array_assoc {
 }
 
 impl_arrow_array_assoc!(Vec<Option<bool>>, ArrowDataType::Boolean, BooleanBuilder);
-impl_arrow_array_assoc!(
-    Vec<Option<String>>,
-    ArrowDataType::LargeUtf8,
-    LargeStringBuilder
-);
+impl_arrow_array_assoc!(Vec<Option<String>>, ArrowDataType::Utf8, StringBuilder);
 impl_arrow_array_assoc!(Vec<Option<i16>>, ArrowDataType::Int16, Int16Builder);
 impl_arrow_array_assoc!(Vec<Option<i32>>, ArrowDataType::Int32, Int32Builder);
 impl_arrow_array_assoc!(Vec<Option<i64>>, ArrowDataType::Int64, Int64Builder);
@@ -718,3 +731,8 @@ impl_arrow_array_assoc!(Vec<Option<u32>>, ArrowDataType::UInt32, UInt32Builder);
 impl_arrow_array_assoc!(Vec<Option<u64>>, ArrowDataType::UInt64, UInt64Builder);
 impl_arrow_array_assoc!(Vec<Option<f32>>, ArrowDataType::Float32, Float32Builder);
 impl_arrow_array_assoc!(Vec<Option<f64>>, ArrowDataType::Float64, Float64Builder);
+
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../arrow_assoc_tests.rs"]
+mod tests;
