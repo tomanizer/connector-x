@@ -7,11 +7,9 @@ from pathlib import Path
 # Fork maintainer, #130. Re-evaluate on sync or by the expiry, whichever is first.
 EXPIRY = datetime.date(2027, 1, 17)
 # Each exception applies only to staging with synthetic fixtures. No distribution.
-EXCEPTIONS = {
+COMMON = {
     # Maintenance notices without a fixed version, inherited macro/time and test stacks.
     "ansi_term@0.12.1": "2021-0139",
-    "astral-tokio-tar@0.6.4": "2026-0440",
-    "bincode@2.0.1": "2025-0141",
     "chrono@0.4.45": "2026-0543",
     "chrono-tz@0.10.4": "2026-0555",
     "chrono-tz@0.8.6": "2026-0555",
@@ -21,13 +19,10 @@ EXCEPTIONS = {
     "humantime@2.4.0": "2026-0542",
     "instant@0.1.13": "2024-0384",
     "paste@1.0.15": "2024-0436",
-    "pin-utils@0.1.0": "2026-0441",
     "proc-macro-error2@2.0.1": "2026-0173",
     "rustls-pemfile@1.0.4": "2025-0134",
     # Legacy terminal detection, no fix. Restrict qualification to Linux CI.
     "atty@0.2.14": "2024-0375 2021-0145",
-    # AWS signing stack. No real cloud keys or credentials in these runs.
-    "crypto-bigint@0.5.5": "2026-0387",
     # Legacy HTTP clients need a coordinated TLS upgrade. Exclude remote HTTPS
     # sources, untrusted peers and TLS session logging from fixture runs.
     "h2@0.3.27": "2026-0258",
@@ -39,13 +34,23 @@ EXCEPTIONS = {
     # Legacy cache and RNG consumers. Exclude MySQL and custom logging.
     "lru@0.12.5": "2026-0002 2026-0253",
     "rand@0.7.3": "2026-0097",
-    # Profiler and object-store XML parsers. No external XML or object stores.
+}
+
+
+# These findings were absent from the Python lock at the 18 December review.
+# Restrict them to the core graph and block a new exposure in the wheel.
+CORE_ONLY = {
+    "astral-tokio-tar@0.6.4": "2026-0440",
+    "bincode@2.0.1": "2025-0141",
+    "pin-utils@0.1.0": "2026-0441",
+    "crypto-bigint@0.5.5": "2026-0387",
     "quick-xml@0.26.0": "2026-0194 2026-0195",
     "quick-xml@0.39.4": "2026-0194 2026-0195",
 }
 
 
 def check(lock):
+    exceptions = COMMON | CORE_ONLY if lock == Path("Cargo.lock") else COMMON
     proc = subprocess.run(["cargo", "audit", "--json", "--file", str(lock)],
                           stdout=subprocess.PIPE, check=False)
     report = json.loads(proc.stdout)
@@ -58,7 +63,7 @@ def check(lock):
         package = item["package"]
         key = f'{package["name"]}@{package["version"]}'
         advisory = (item.get("advisory") or {}).get("id")
-        allowed = advisory in {"RUSTSEC-" + i for i in EXCEPTIONS.get(key, "").split()}
+        allowed = advisory in {"RUSTSEC-" + i for i in exceptions.get(key, "").split()}
         print(lock, key, advisory or item.get("kind"), "excepted" if allowed else "BLOCK")
         ok &= allowed
     print(lock, report["lockfile"]["dependency-count"], "packages checked")
