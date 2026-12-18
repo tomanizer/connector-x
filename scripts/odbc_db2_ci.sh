@@ -19,6 +19,14 @@ cid=$(docker create "$image")
 trap 'docker rm -v "$cid" >/dev/null' EXIT
 sudo mkdir -p /opt/ibm/db2
 sudo docker cp "$cid:$root" /opt/ibm/db2/
+# This is a full installation. Preserve the matching registry and
+# initialise a client instance, distinct from the database container.
+test ! -e /var/db2
+sudo docker cp "$cid:/var/db2" /var/db2
+sudo useradd --create-home --shell /bin/bash cxcli
+sudo "$root/instance/db2icrt" -s client cxcli
+echo "DB2INSTANCE=cxcli" >> "$GITHUB_ENV"
+sudo -iu cxcli bash -c '. "$HOME/sqllib/db2profile" && db2level'
 driver="$root/lib64/libdb2o.so"
 test -f "$driver"
 echo "92e8af9ed3aebee30fff4e048ad61931bc1eb9b37f54a67c669868b7cf6d0255  $driver" | sha256sum --check

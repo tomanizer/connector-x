@@ -500,6 +500,16 @@ fn wait_for_odbc_query(conn: &str, query: &str, timeout: Duration, label: &str) 
             .and_then(|conn| conn.execute(query, (), Some(5)).map(|_| ()))
         {
             Ok(()) => return,
+            Err(odbc_api::Error::Diagnostics { record, .. }) => {
+                if Instant::now() >= deadline {
+                    panic!(
+                        "{label} readiness SQLSTATE {} native {}",
+                        String::from_utf8_lossy(&record.state.0),
+                        record.native_error
+                    );
+                }
+                "driver returned diagnostics"
+            }
             Err(_) => "connection or probe failed",
         };
 
@@ -679,7 +689,7 @@ pub fn db2_odbc_url() -> String {
             shell_single_quote(&password)
         );
         let init_cmd = format!("su - db2inst1 -c {}", shell_single_quote(&db2_init));
-        let mut exec = container
+        let exec = container
             .exec(
                 ExecCommand::new(["bash", "-lc", init_cmd.as_str()])
                     .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
