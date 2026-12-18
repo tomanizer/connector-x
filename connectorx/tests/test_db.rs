@@ -500,6 +500,16 @@ fn wait_for_odbc_query(conn: &str, query: &str, timeout: Duration, label: &str) 
             .and_then(|conn| conn.execute(query, (), Some(5)).map(|_| ()))
         {
             Ok(()) => return,
+            Err(odbc_api::Error::Diagnostics { record, .. }) => {
+                if Instant::now() >= deadline {
+                    panic!(
+                        "{label} readiness SQLSTATE {} native {}",
+                        String::from_utf8_lossy(&record.state.0),
+                        record.native_error
+                    );
+                }
+                "driver returned diagnostics"
+            }
             Err(_) => "connection or probe failed",
         };
 
@@ -592,6 +602,23 @@ pub fn postgres_odbc_conn() -> String {
     env::var("ODBC_CONN").expect("ODBC_CONN must be set")
 }
 
+#[cfg(any(feature = "src_db2", feature = "src_sybase"))]
+// Run only against a freshly initialized testcontainer. The private child
+// inherits the URL and raw connection set by test_db, never as arguments.
+fn check_installed_wheel(backend: &str) {
+    if let Some(python) = std::env::var_os("CONNECTORX_VENDOR_PYTHON") {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/odbc_vendor_smoke.py");
+        assert!(std::process::Command::new(python)
+            .arg("-I")
+            .arg(script)
+            .arg(backend)
+            .status()
+            .expect("launch vendor wheel probe")
+            .success());
+    }
+}
+
 #[cfg(feature = "src_db2")]
 pub fn db2_odbc_url() -> String {
     DB2_ODBC_INIT.call_once(|| {
@@ -662,7 +689,7 @@ pub fn db2_odbc_url() -> String {
             shell_single_quote(&password)
         );
         let init_cmd = format!("su - db2inst1 -c {}", shell_single_quote(&db2_init));
-        let mut exec = container
+        let exec = container
             .exec(
                 ExecCommand::new(["bash", "-lc", init_cmd.as_str()])
                     .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
@@ -693,6 +720,7 @@ pub fn db2_odbc_url() -> String {
             ),
         );
 
+        check_installed_wheel("db2");
         std::mem::forget(container);
     });
 
@@ -739,11 +767,7 @@ pub fn sybase_odbc_url() -> String {
             .with_startup_timeout(Duration::from_secs(300))
             .with_env_var("SYBASE_PASSWORD", password.as_str())
             .with_env_var("SYBASE_SA_PASSWORD", password.as_str())
-            .with_env_var("SA_PASSWORD", password.as_str())
-            .with_mount(Mount::bind_mount(
-                init_script.to_string_lossy().into_owned(),
-                "/tmp/odbc_sybase.sql".to_string(),
-            ));
+            .with_env_var("SA_PASSWORD", password.as_str());
 
         let container = image.start().expect("start Sybase ODBC testcontainer");
         let host = container
@@ -768,21 +792,27 @@ pub fn sybase_odbc_url() -> String {
         );
         wait_for_odbc_ready(&odbc_conn, Duration::from_secs(300), "Sybase ODBC");
 
-        let init_cmd = format!(
-            "if [ -f /opt/sybase/SYBASE.sh ]; then . /opt/sybase/SYBASE.sh; fi; isql -Usa -P{} -SMYSYBASE -Dtempdb -Jutf8 -i /tmp/odbc_sybase.sql",
-            shell_single_quote(&password)
-        );
-        let mut exec = container
-            .exec(
-                ExecCommand::new(["bash", "-lc", init_cmd.as_str()])
-                    .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
-            )
-            .expect("exec Sybase init script");
-        let code = exec
-            .exit_code()
-            .expect("read Sybase init exit code")
-            .unwrap_or(-1);
-        assert_eq!(code, 0, "Sybase fixture initialization failed");
+        // The fixture has one standalone GO per batch. Send the UTF-8
+        // batches on the same tempdb connection, without a second CLI or
+        // a bind mount into the vendor image.
+        let seed = fs::read_to_string(init_script).expect("read ASE fixture");
+        let db = environment()
+            .unwrap()
+            .connect_with_connection_string(&odbc_conn, ConnectionOptions::default())
+            .expect("open ASE fixture session");
+        let mut sql = String::new();
+        for (line, text) in seed.lines().enumerate() {
+            if text.trim().eq_ignore_ascii_case("go") {
+                db.execute(sql.trim(), (), Some(30))
+                    .unwrap_or_else(|_| panic!("ASE fixture batch ending at line {} failed", line + 1));
+                sql.clear();
+            } else {
+                sql.push_str(text);
+                sql.push('\n');
+            }
+        }
+        assert!(sql.trim().is_empty(), "unterminated ASE fixture batch");
+        drop(db);
 
         env::set_var("SYBASE_ODBC_CONN", odbc_conn);
         env::set_var(
@@ -794,6 +824,7 @@ pub fn sybase_odbc_url() -> String {
             ),
         );
 
+        check_installed_wheel("sybase");
         std::mem::forget(container);
     });
 

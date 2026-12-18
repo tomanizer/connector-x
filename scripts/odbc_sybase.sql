@@ -178,9 +178,9 @@ values (
     'plain varchar',
     replicate('t', 1200),
     convert(unichar(16), N'Grusse'),
-    convert(univarchar(64), N'Grüße Tokyo'),
+    convert(univarchar(64), U&'Gr\00FC\00DFe Tokyo'),
     replicate(convert(univarchar(1), N'u'), 1200),
-    convert(unitext, N'Unitext Grüße Tokyo')
+    convert(unitext, U&'Unitext Gr\00FC\00DFe Tokyo')
 )
 go
 

@@ -1048,3 +1048,39 @@ fn test_db2_wide_decimal_table_and_stream() {
     assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
     assert!(stream.next_batch().is_none());
 }
+
+#[test]
+fn test_db2_timestamp_fractional_precision() {
+    if !use_db2_testcontainer() {
+        test_db::skip("timestamp scale requires the Db2 fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::db2_odbc_url(), None).unwrap();
+    let exact = [CXQuery::naked(
+        "select cast('2024-01-02 03:04:05.123456' as timestamp(6)) as ts from sysibm.sysdummy1",
+    )];
+    let table = get_arrow(&conn, None, &exact, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    let column = table[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(column.value(0).rem_euclid(1_000_000), 123456);
+    let mut stream =
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &exact, 1, None).unwrap();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), table[0]);
+    assert!(stream.next_batch().is_none());
+    let too_precise = [CXQuery::naked(
+        "select cast('2024-01-02 03:04:05.1234567' as timestamp(7)) as ts from sysibm.sysdummy1",
+    )];
+    let err = get_arrow(&conn, None, &too_precise, None)
+        .err()
+        .expect("must reject sub-microsecond precision");
+    assert!(err.to_string().contains("unsupported temporal precision"));
+    assert!(
+        connectorx::get_arrow::new_record_batch_iter(&conn, None, &too_precise, 1, None).is_err()
+    );
+}

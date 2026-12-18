@@ -26,11 +26,15 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
 
       - name: Install unixODBC and FreeTDS
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev tdsodbc freetds-bin pkg-config libssl-dev libkrb5-dev libclang-dev
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst tdsodbc freetds-bin pkg-config libssl-dev libkrb5-dev libclang-dev
           if ! odbcinst -q -d | grep -qx '\[FreeTDS\]'; then
             driver="$(dpkg -L tdsodbc | grep -m1 'libtdsodbc.so$')"
             printf '[FreeTDS]\nDescription=FreeTDS ODBC driver\nDriver=%s\n' "$driver" | sudo tee -a /etc/odbcinst.ini
@@ -38,6 +42,22 @@ jobs:
           odbcinst -q -d
           docker ps
 
+      - name: Verify fixture and driver before startup
+        run: |
+          set -euo pipefail
+          odbcinst -q -d -n "FreeTDS"
+          df -h /
+          test "$(df -Pk / | awk 'NR==2 {print $4}')" -ge 10000000
+          image="datagrip/sybase@sha256:eaebcdaf257cb929943a7da1b4bcbe663f48eceadb06c742ea3a88dc0b8f57dd"
+          docker pull --platform linux/amd64 "$image"
+          docker tag "$image" datagrip/sybase:16.0
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Build a local test wheel for the seeded fixture
+        run: bash scripts/odbc_vendor_wheel.sh
       - name: Run seeded suite and route comparisons
         run: |
           rustc -Vv
@@ -53,7 +73,8 @@ jobs:
       vars.CONNECTORX_VENDOR_FIXTURES_APPROVED == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: Db2 testcontainer
-    runs-on: ubuntu-latest
+    # IBM CLI requires libxml2.so.2, removed from Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CONNECTORX_DB2_TESTCONTAINER: "1"
@@ -61,49 +82,35 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Free disk space for the Db2 image
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
 
       - name: Install unixODBC
         run: |
           sudo apt-get update
-          sudo apt-get install -y unixodbc unixodbc-dev pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
-          sudo apt-get install -y libaio1 || sudo apt-get install -y libaio1t64
+          sudo apt-get install -y unixodbc unixodbc-dev odbcinst pkg-config libssl-dev libkrb5-dev libclang-dev curl tar gzip libxml2 libstdc++6
+          sudo apt-get install -y libaio1t64
 
-      - name: Install Db2 ODBC/CLI driver
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/db2"
-          curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz -o "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
-          sha256sum "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
-          tar -xzf "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" -C "$RUNNER_TEMP/db2"
-          # unixODBC on 64-bit Linux needs libdb2o.so (64-bit SQLLEN); libdb2.so
-          # fails with SQLLEN conversion errors.
-          driver="$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
-          test -f "$driver" || { echo "::error::$driver not found in the IBM clidriver package"; ls "$RUNNER_TEMP/db2/clidriver/lib"; exit 1; }
-          printf '[IBM DB2 ODBC DRIVER]\nDescription=IBM DB2 ODBC CLI Driver\nDriver=%s\n' "$driver" | sudo tee -a /etc/odbcinst.ini
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/db2/clidriver/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-          odbcinst -q -d
-          docker ps
+      - name: Verify Db2 fixture and register the full 64-bit CLI
+        run: bash scripts/odbc_db2_ci.sh
 
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Build a local test wheel for the seeded fixture
+        run: bash scripts/odbc_vendor_wheel.sh
       - name: Run seeded suite and route comparisons
         run: |
           rustc -Vv
           df -h /
           odbcinst -j
-          if test -x "$RUNNER_TEMP/db2/clidriver/bin/db2level"; then
-            "$RUNNER_TEMP/db2/clidriver/bin/db2level"
-          else
-            sha256sum "$RUNNER_TEMP/db2/clidriver/lib/libdb2o.so"
-          fi
           dpkg-query -W unixodbc
           python3 scripts/odbc_gate.py db2 live
       - if: always()

@@ -10,12 +10,24 @@ SUMMARY = re.compile(
 )
 
 
+def vendor_metrics(output, backend):
+    pattern = (rf"^CX_VENDOR {re.escape(backend)} sessions=8 rss_kib=[0-9]+ "
+               r"drop_ms=[0-9]+ worker_ms=[0-9]+ timeout_ms=[0-9]+$")
+    matches = re.findall(pattern, output, re.M)
+    if len(matches) != 1:
+        raise SystemExit("Missing or ambiguous vendor probe result")
+    return matches[0]
+
+
 def run(target, features, minimum, live, selected=()):
     command = ["cargo", "test", "--locked", "-p", "connectorx", "--no-default-features",
                "--features", features, "--test", target, "--", "--nocapture", "--test-threads=1"]
     if selected:
         command.extend(["--exact", *selected])
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    env = os.environ.copy()
+    if target != "test_odbc_route_compare" or not live:
+        env.pop("CONNECTORX_VENDOR_PYTHON", None)
+    result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
     matches = SUMMARY.findall(output)
@@ -33,16 +45,32 @@ def run(target, features, minimum, live, selected=()):
             print("Failed test", name)
         for path in re.findall(r"panicked at ((?:connectorx/)?(?:tests|src)/[a-z0-9_/]+\.rs:\d+:\d+)", output):
             print("Assertion site", path)
+        for state in re.findall(r"Observer SQLSTATE [A-Z0-9]{5}", output):
+            print(state)
+        for precision in set(re.findall(r"unsupported temporal precision (-?[0-9]+)", output)):
+            print("Unsupported timestamp/time digits", precision)
+        for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
+            print(code)
+        for line in re.findall(r"Vendor probe failed at line (\d+)", output):
+            print("Vendor probe line", line)
+        for line in re.findall(r"ASE fixture batch ending at line (\d+) failed", output):
+            print("ASE fixture line", line)
         for tag in ("SQLGetData", "unsupported", "timeout", "truncated", "precision",
                     "invalid", "NoTotal", "HYT00", "HY000", "22003", "22001"):
             if any(tag in line for line in output.splitlines() if "Err" in line):
                 print("Diagnostic category", tag)
         raise SystemExit("ODBC coverage incomplete")
+    if target == "test_odbc_route_compare" and live and os.environ.get("CONNECTORX_VENDOR_PYTHON"):
+        metrics = vendor_metrics(output, "db2" if "src_db2" in features else "sybase")
+        print(metrics)
+        if "GITHUB_STEP_SUMMARY" in os.environ:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
+                print(metrics, file=out)
 
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    floors = {"odbc": 26, "db2": 21, "sybase": 29}
+    floors = {"odbc": 26, "db2": 22, "sybase": 29}
     if (backend, mode) == ("combined", "offline"):
         features = "src_odbc src_db2 src_sybase dst_arrow fptr"
         for name, floor in floors.items():
@@ -71,6 +99,9 @@ if __name__ == "__main__":
         raise SystemExit("expected live, configured or offline")
     features = f"src_{backend} dst_arrow fptr"
     if live:
+        if backend != "odbc" and (os.environ.get(backend.upper() + "_URL")
+                                  or os.environ.get(backend.upper() + "_ODBC_CONN")):
+            raise SystemExit("Seeded qualification must create its own disposable fixture")
         os.environ[f"CONNECTORX_{backend.upper()}_TESTCONTAINER"] = "1"
         os.environ["CONNECTORX_FAIL_ON_SKIP"] = "1"
         if backend != "odbc":
