@@ -87,7 +87,6 @@ def check(port, password, cursor):
             rows = rows.read_all()
         assert rows.column(0).to_pylist() == [1]
 
-
     url = cx.ConnectionUrl(
         backend="odbc", server="127.0.0.1", port=port, database="postgres",
         username="postgres", password=password, driver="PostgreSQL Unicode",

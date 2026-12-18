@@ -29,6 +29,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlparser::dialect::MySqlDialect;
 use std::marker::PhantomData;
+use std::sync::Arc;
 pub use typesystem::MySQLTypeSystem;
 
 type MysqlConn = PooledConnection<MySqlConnectionManager>;
@@ -44,18 +45,16 @@ fn get_total_rows(conn: &mut MysqlConn, query: &CXQuery<String>) -> usize {
         .ok_or_else(|| anyhow!("mysql failed to get the count of query: {}", query))?
 }
 
-/// Takes a connection from the pool and runs the pre-execution queries on it.
+/// Check out a connection and run setup once per session.
 #[throws(MySQLSourceError)]
 fn pooled_conn(
     pool: &Pool<MySqlConnectionManager>,
-    pre_execution_queries: &Option<Vec<String>>,
+    pre_execution_queries: &Option<Arc<[String]>>,
 ) -> MysqlConn {
     let mut conn = pool.get()?;
-    if let Some(pre_queries) = pre_execution_queries {
-        for pre_query in pre_queries {
-            conn.query_drop(pre_query)?;
-        }
-    }
+    super::initialize_session(&mut conn, pre_execution_queries, |conn, sql| {
+        conn.query_drop(sql)
+    })?;
     conn
 }
 
@@ -66,7 +65,7 @@ pub struct MySQLSource<P> {
     queries: Vec<CXQuery<String>>,
     names: Vec<String>,
     schema: Vec<MySQLTypeSystem>,
-    pre_execution_queries: Option<Vec<String>>,
+    pre_execution_queries: Option<Arc<[String]>>,
     _protocol: PhantomData<P>,
 }
 
@@ -159,7 +158,7 @@ where
     }
 
     fn set_pre_execution_queries(&mut self, pre_execution_queries: Option<&[String]>) {
-        self.pre_execution_queries = pre_execution_queries.map(|s| s.to_vec());
+        self.pre_execution_queries = pre_execution_queries.map(Arc::from);
     }
 
     #[throws(MySQLSourceError)]

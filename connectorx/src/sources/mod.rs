@@ -41,6 +41,36 @@ use crate::sql::CXQuery;
 use crate::typesystem::{TypeAssoc, TypeSystem};
 use std::fmt::Debug;
 
+// r2d2 keeps extensions on the physical connection across checkouts. A
+// replacement connection starts empty. Never mark a partial setup complete.
+#[cfg(any(feature = "src_mysql", feature = "src_postgres"))]
+fn initialize_session<M: r2d2::ManageConnection, E>(
+    conn: &mut r2d2::PooledConnection<M>,
+    setup: &Option<std::sync::Arc<[String]>>,
+    mut execute: impl FnMut(&mut M::Connection, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    use r2d2::PooledConnection;
+    use std::sync::Arc;
+
+    struct Applied(Arc<[String]>);
+
+    let Some(queries) = setup else {
+        return Ok(());
+    };
+    if PooledConnection::extensions(conn)
+        .get::<Applied>()
+        .is_some_and(|previous| Arc::ptr_eq(&previous.0, queries))
+    {
+        return Ok(());
+    }
+
+    for query in queries.iter() {
+        execute(conn, query)?;
+    }
+    PooledConnection::extensions_mut(conn).insert(Applied(Arc::clone(queries)));
+    Ok(())
+}
+
 /// A `Source` connects to a database, fetches the metadata of a query and splits the work into
 /// [`SourcePartition`]s, one per partitioned query.
 ///
