@@ -26,6 +26,10 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
 
       - name: Install unixODBC and FreeTDS
         run: |
@@ -83,6 +87,10 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectorx-python
 
       - name: Install unixODBC
         run: |

@@ -19,6 +19,15 @@ cid=$(docker create "$image")
 trap 'docker rm -v "$cid" >/dev/null' EXIT
 sudo mkdir -p /opt/ibm/db2
 sudo docker cp "$cid:$root" /opt/ibm/db2/
+# This is a full installation. Preserve the matching registry and
+# initialise a client instance, distinct from the database container.
+test ! -e /var/db2
+sudo docker cp "$cid:/var/db2" /var/db2
+owner=$(id -un)
+test "$owner" != root
+sudo "$root/instance/db2icrt" -s client -nosharedgroup "$owner"
+echo "DB2INSTANCE=$owner" >> "$GITHUB_ENV"
+bash -c '. "$HOME/sqllib/db2profile" && db2level'
 driver="$root/lib64/libdb2o.so"
 test -f "$driver"
 echo "92e8af9ed3aebee30fff4e048ad61931bc1eb9b37f54a67c669868b7cf6d0255  $driver" | sha256sum --check
