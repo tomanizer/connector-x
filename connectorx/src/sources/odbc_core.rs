@@ -1784,7 +1784,21 @@ where
     for col in 1..=ncols {
         let column_name = cursor.col_name(col)?;
         let data_type = cursor.col_data_type(col)?;
-        let nullability = cursor.col_nullability(col)?;
+        // IBM CLI can return the timestamp display width for SQL_DESC_PRECISION.
+        // SQLDescribeCol provides the fractional digits and nullability for this
+        // same cursor, without executing a separate metadata query. Do not
+        // clamp a real high-precision timestamp to fit Arrow microseconds.
+        let (data_type, nullability) =
+            if matches!(data_type, DataType::Timestamp { precision: 19.. }) {
+                let mut description = odbc_api::ColumnDescription::default();
+                cursor.describe_col(col, &mut description)?;
+                if !matches!(description.data_type, DataType::Timestamp { .. }) {
+                    return Err(anyhow!("inconsistent ODBC timestamp metadata").into());
+                }
+                (description.data_type, description.nullability)
+            } else {
+                (data_type, cursor.col_nullability(col)?)
+            };
         let ty = map_type(data_type, nullability, &column_name)?;
         buffer_max_lens.push(ty.buffer_max_len(data_type, default_max_len));
         schema.push(ty);
