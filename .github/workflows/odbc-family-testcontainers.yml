@@ -38,6 +38,17 @@ jobs:
           odbcinst -q -d
           docker ps
 
+      - name: Verify fixture and driver before startup
+        run: |
+          set -euo pipefail
+          odbcinst -q -d -n "FreeTDS"
+          df -h /
+          test "$(df -Pk / | awk 'NR==2 {print $4}')" -ge 10000000
+          image="datagrip/sybase@sha256:eaebcdaf257cb929943a7da1b4bcbe663f48eceadb06c742ea3a88dc0b8f57dd"
+          docker pull --platform linux/amd64 "$image"
+          docker tag "$image" datagrip/sybase:16.0
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
+
       - name: Run seeded suite and route comparisons
         run: |
           rustc -Vv
@@ -83,6 +94,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/db2"
           curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz -o "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
+          echo "77b754d19be2cd5c55f6feb8bd951c2b17aa6646289944855612c5a2ac555f55  $RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" | sha256sum --check
           sha256sum "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz"
           tar -xzf "$RUNNER_TEMP/db2/linuxx64_odbc_cli.tar.gz" -C "$RUNNER_TEMP/db2"
           # unixODBC on 64-bit Linux needs libdb2o.so (64-bit SQLLEN); libdb2.so
@@ -93,6 +105,17 @@ jobs:
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/db2/clidriver/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           odbcinst -q -d
           docker ps
+
+      - name: Verify fixture and driver before startup
+        run: |
+          set -euo pipefail
+          odbcinst -q -d -n "IBM DB2 ODBC DRIVER"
+          df -h /
+          test "$(df -Pk / | awk 'NR==2 {print $4}')" -ge 16000000
+          image="icr.io/db2_community/db2@sha256:c59268135d4d120f4a39f0a577f48f0acd199d8dbe89c95c45b290ac41f0fd8b"
+          docker pull --platform linux/amd64 "$image"
+          docker tag "$image" icr.io/db2_community/db2:latest
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image"
 
       - name: Run seeded suite and route comparisons
         run: |
