@@ -120,20 +120,18 @@ fn function(name: &str, args: Vec<FunctionArg>) -> Expr {
     })
 }
 
-fn has_limit(query: &Query) -> bool {
-    match &query.limit_clause {
-        Some(LimitClause::LimitOffset { limit, .. }) => limit.is_some(),
-        Some(LimitClause::OffsetCommaLimit { .. }) => true,
-        None => false,
+// SQL Server disallows a bare ORDER BY in a derived table. Keep it whenever
+// it determines row membership, including OFFSET without a LIMIT.
+fn trim_derived_ordering(query: &mut Query) {
+    if query.limit_clause.is_some() || query.fetch.is_some() {
+        return;
     }
-}
-
-fn has_offset(query: &Query) -> bool {
-    match &query.limit_clause {
-        Some(LimitClause::LimitOffset { offset, .. }) => offset.is_some(),
-        Some(LimitClause::OffsetCommaLimit { .. }) => true,
-        None => false,
+    if let Some(select) = query.as_select_mut() {
+        if select.top.is_some() {
+            return;
+        }
     }
+    query.order_by = None;
 }
 
 // set the LIMIT of a query, keeping any existing OFFSET
@@ -278,13 +276,10 @@ pub fn count_query<T: Dialect>(sql: &CXQuery<String>, dialect: &T) -> CXQuery<St
                         .as_query()
                         .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?
                         .clone();
-                    if !has_offset(&query) {
-                        query.order_by = None; // mssql offset must appear with order by
+                    trim_derived_ordering(&mut query);
+                    if let Some(select) = query.as_select_mut() {
+                        select.sort_by.clear();
                     }
-                    let select = query
-                        .as_select_mut()
-                        .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?;
-                    select.sort_by = vec![];
                     wrap_query(&mut query, projection, None, table_alias)
                 }
                 CXQuery::Wrapped(ast) => {
@@ -295,11 +290,13 @@ pub fn count_query<T: Dialect>(sql: &CXQuery<String>, dialect: &T) -> CXQuery<St
                         .as_query()
                         .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?
                         .clone();
-                    let select = query
-                        .as_select_mut()
-                        .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?;
-                    select.projection = projection;
-                    Statement::Query(Box::new(query))
+                    if let Some(select) = query.as_select_mut() {
+                        select.projection = projection;
+                        Statement::Query(Box::new(query))
+                    } else {
+                        trim_derived_ordering(&mut query);
+                        wrap_query(&mut query, projection, None, table_alias)
+                    }
                 }
             };
             format!("{}", ast_count)
@@ -451,11 +448,6 @@ pub fn single_col_partition_query<T: Dialect>(
                 .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?
                 .clone();
 
-            let select = query
-                .as_select_mut()
-                .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?
-                .clone();
-
             let lb = Expr::BinaryOp {
                 left: Box::new(number(lower)),
                 op: BinaryOperator::LtEq,
@@ -474,13 +466,7 @@ pub fn single_col_partition_query<T: Dialect>(
                 right: Box::new(ub),
             };
 
-            if !has_limit(&query) && select.top.is_none() && query.order_by.is_some() {
-                // order by in a partition query does not make sense because partition is unordered.
-                // clear the order by beceause mssql does not support order by in a derived table.
-                // also order by in the derived table does not make any difference.
-                query.order_by = None;
-            }
-
+            trim_derived_ordering(&mut query);
             let ast_part: Statement = wrap_query(
                 &mut query,
                 vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
@@ -536,9 +522,7 @@ pub fn get_partition_range_query<T: Dialect>(sql: &str, col: &str, dialect: &T) 
                 .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?
                 .clone();
 
-            if !has_limit(&query) && !has_offset(&query) {
-                query.order_by = None; // only omit orderby when there is no limit and offset in the query
-            }
+            trim_derived_ordering(&mut query);
             let projection = vec![
                 SelectItem::UnnamedExpr(function("min", args.clone())),
                 SelectItem::UnnamedExpr(function("max", args)),
@@ -579,7 +563,7 @@ pub fn get_partition_range_query_sep<T: Dialect>(
                 .ok_or_else(|| ConnectorXError::SqlQueryNotSupported(sql.to_string()))?
                 .clone();
 
-            query.order_by = None;
+            trim_derived_ordering(&mut query);
             let args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(
                 Expr::CompoundIdentifier(vec![Ident::new(RANGE_TMP_TAB_NAME), Ident::new(col)]),
             ))];
@@ -742,6 +726,55 @@ mod tests {
         assert_eq!(
             limit1_query(&query, &MySqlDialect {}).unwrap().as_str(),
             "SELECT id FROM items LIMIT 2, 1"
+        );
+    }
+
+    #[test]
+    fn pagination_preserves_row_selection_in_all_wrappers() {
+        fn check(sql: &str, dialect: &impl sqlparser::dialect::Dialect) {
+            let (min, max) = get_partition_range_query_sep(sql, "id", dialect).unwrap();
+            for rewritten in [
+                single_col_partition_query(sql, "id", 1, 10, dialect).unwrap(),
+                count_query(&CXQuery::naked(sql), dialect)
+                    .unwrap()
+                    .to_string(),
+                get_partition_range_query(sql, "id", dialect).unwrap(),
+                min,
+                max,
+            ] {
+                assert!(rewritten.contains("ORDER BY id DESC"), "{rewritten}");
+            }
+        }
+        check(
+            "SELECT id FROM items ORDER BY id DESC OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
+            &MsSqlDialect {},
+        );
+        check(
+            "SELECT TOP 5 id FROM items ORDER BY id DESC",
+            &MsSqlDialect {},
+        );
+        for tail in ["OFFSET 10", "FETCH FIRST 5 ROWS ONLY", "LIMIT 5"] {
+            check(
+                &format!("SELECT id FROM items ORDER BY id DESC {tail}"),
+                &sqlparser::dialect::PostgreSqlDialect {},
+            );
+        }
+    }
+
+    #[test]
+    fn counts_and_partitions_compound_queries_as_a_whole() {
+        let sql = "SELECT id FROM a UNION ALL SELECT id FROM b";
+        for q in [CXQuery::naked(sql), CXQuery::Wrapped(sql.to_owned())] {
+            let count = count_query(&q, &GenericDialect {}).unwrap();
+            assert_eq!(
+                count.as_str(),
+                format!("SELECT count(*) FROM ({sql}) AS CXTMPTAB_COUNT")
+            );
+        }
+        let part = single_col_partition_query(sql, "id", 1, 10, &GenericDialect {}).unwrap();
+        assert!(
+            part.contains(&format!("FROM ({sql}) AS CXTMPTAB_PART WHERE ")),
+            "{part}"
         );
     }
 

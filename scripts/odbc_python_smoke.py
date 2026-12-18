@@ -74,6 +74,16 @@ def check(port, password, cursor):
         backend="postgresql", server="127.0.0.1", port=port, database="postgres",
         username="postgres", password=password,
     )
+    compound = cx.read_sql(native, "SELECT 1 AS id UNION ALL SELECT 1 UNION ALL SELECT 3")
+    assert sorted(compound["id"].tolist()) == [1, 1, 3]
+    page = cx.read_sql(
+        native,
+        "SELECT id FROM generate_series(1, 20) AS t(id) ORDER BY id DESC "
+        "OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
+        partition_on="id", partition_num=2,
+    )
+    assert sorted(page["id"].tolist()) == [6, 7, 8, 9, 10]
+
     for kind in ("arrow", "arrow_stream"):
         print("checking native PostgreSQL setup", kind, flush=True)
         rows = cx.read_sql(
