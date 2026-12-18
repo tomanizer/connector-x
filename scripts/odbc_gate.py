@@ -45,6 +45,8 @@ def run(target, features, minimum, live, selected=()):
             print("Failed test", name)
         for path in re.findall(r"panicked at ((?:connectorx/)?(?:tests|src)/[a-z0-9_/]+\.rs:\d+:\d+)", output):
             print("Assertion site", path)
+        for state in re.findall(r"Observer SQLSTATE [A-Z0-9]{5}", output):
+            print(state)
         for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
             print(code)
         for line in re.findall(r"Vendor probe failed at line (\d+)", output):

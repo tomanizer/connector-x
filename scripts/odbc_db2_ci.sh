@@ -23,10 +23,11 @@ sudo docker cp "$cid:$root" /opt/ibm/db2/
 # initialise a client instance, distinct from the database container.
 test ! -e /var/db2
 sudo docker cp "$cid:/var/db2" /var/db2
-sudo useradd --create-home --shell /bin/bash cxcli
-sudo "$root/instance/db2icrt" -s client cxcli
-echo "DB2INSTANCE=cxcli" >> "$GITHUB_ENV"
-sudo -iu cxcli bash -c '. "$HOME/sqllib/db2profile" && db2level'
+owner=$(id -un)
+test "$owner" != root
+sudo "$root/instance/db2icrt" -s client -nosharedgroup "$owner"
+echo "DB2INSTANCE=$owner" >> "$GITHUB_ENV"
+bash -c '. "$HOME/sqllib/db2profile" && db2level'
 driver="$root/lib64/libdb2o.so"
 test -f "$driver"
 echo "92e8af9ed3aebee30fff4e048ad61931bc1eb9b37f54a67c669868b7cf6d0255  $driver" | sha256sum --check

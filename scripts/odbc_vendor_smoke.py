@@ -1,4 +1,5 @@
 """Check the installed wheel against the isolated Rust testcontainer, never a configured server."""
+from contextlib import closing
 import gc
 import os
 from pathlib import Path
@@ -115,15 +116,18 @@ def check(vendor, url):
         check_values(url, vendor)
         wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
-        db.autocommit = False
-        try:
-            cursor.execute("update cx_odbc_edge set name='locked' where id=1")
-            probe = subprocess.run([sys.executable, "-I", __file__, vendor, "blocked"],
-                                   capture_output=True, text=True, timeout=15, check=True)
-            timeout = int(probe.stdout.strip())
-        finally:
-            db.rollback()
-            db.autocommit = True
+        # Keep the observer in autocommit. FreeTDS cannot switch modes
+        # while the session counter still has an active result.
+        with closing(pyodbc.connect(os.environ[vendor.upper() + "_ODBC_CONN"],
+                                    autocommit=False, timeout=10)) as writer:
+            writer.timeout = 10
+            try:
+                writer.execute("update cx_odbc_edge set name='locked' where id=1").close()
+                probe = subprocess.run([sys.executable, "-I", __file__, vendor, "blocked"],
+                                       capture_output=True, text=True, timeout=15, check=True)
+                timeout = int(probe.stdout.strip())
+            finally:
+                writer.rollback()
         wait_empty(sessions, time.monotonic())
         assert cx.read_sql(url, "select name from cx_odbc_edge where id=1",
                            return_type="arrow").column(0)[0].as_py() == "alpha"
@@ -151,6 +155,8 @@ if __name__ == "__main__":
         while trace.tb_next is not None and trace.tb_next.tb_frame.f_code.co_filename == __file__:
             trace = trace.tb_next
         print(f"Vendor probe failed at line {trace.tb_lineno}", file=sys.stderr)
+        if isinstance(error, pyodbc.Error) and error.args:
+            print(f"Observer SQLSTATE {error.args[0][:5]}", file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError):
             import re
             for number in re.findall(r"Vendor probe failed at line (\d+)", error.stderr):
