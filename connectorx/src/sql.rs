@@ -746,6 +746,55 @@ mod tests {
     }
 
     #[test]
+    fn pagination_preserves_row_selection_in_all_wrappers() {
+        fn check(sql: &str, dialect: &impl sqlparser::dialect::Dialect) {
+            let (min, max) = get_partition_range_query_sep(sql, "id", dialect).unwrap();
+            for rewritten in [
+                single_col_partition_query(sql, "id", 1, 10, dialect).unwrap(),
+                count_query(&CXQuery::naked(sql), dialect)
+                    .unwrap()
+                    .to_string(),
+                get_partition_range_query(sql, "id", dialect).unwrap(),
+                min,
+                max,
+            ] {
+                assert!(rewritten.contains("ORDER BY id DESC"), "{rewritten}");
+            }
+        }
+        check(
+            "SELECT id FROM items ORDER BY id DESC OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
+            &MsSqlDialect {},
+        );
+        check(
+            "SELECT TOP 5 id FROM items ORDER BY id DESC",
+            &MsSqlDialect {},
+        );
+        for tail in ["OFFSET 10", "FETCH FIRST 5 ROWS ONLY", "LIMIT 5"] {
+            check(
+                &format!("SELECT id FROM items ORDER BY id DESC {tail}"),
+                &sqlparser::dialect::PostgreSqlDialect {},
+            );
+        }
+    }
+
+    #[test]
+    fn counts_and_partitions_compound_queries_as_a_whole() {
+        let sql = "SELECT id FROM a UNION ALL SELECT id FROM b";
+        for q in [CXQuery::naked(sql), CXQuery::Wrapped(sql.to_owned())] {
+            let count = count_query(&q, &GenericDialect {}).unwrap();
+            assert_eq!(
+                count.as_str(),
+                format!("SELECT count(*) FROM ({sql}) AS CXTMPTAB_COUNT")
+            );
+        }
+        let part = single_col_partition_query(sql, "id", 1, 10, &GenericDialect {}).unwrap();
+        assert!(
+            part.contains(&format!("FROM ({sql}) AS CXTMPTAB_PART WHERE ")),
+            "{part}"
+        );
+    }
+
+    #[test]
     fn keeps_ordering_when_query_has_limit_or_offset() {
         let sql = "SELECT id FROM items ORDER BY id LIMIT 5 OFFSET 2";
         let dialect = GenericDialect {};
