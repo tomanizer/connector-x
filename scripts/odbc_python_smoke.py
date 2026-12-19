@@ -70,6 +70,33 @@ def check_session_limit(url, cursor):
           resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024 if os.uname().sysname == "Darwin" else 1))
 
 
+def disconnect_during_stream(url, cursor):
+    # Only the explicitly marked worker on this private container may be stopped.
+    reader = cx.read_sql(url.replace("query_timeout_secs=1", "query_timeout_secs=30"),
+                         ["select 1 as id", "select 2 as id from pg_sleep(20) /* m2_worker */"],
+                         return_type="arrow_stream", batch_size=1)
+    assert reader.read_next_batch().column(0).to_pylist() == [1]
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        cursor.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                       "WHERE pid<>pg_backend_pid() AND state='active' AND query LIKE '%m2_worker%'")
+        if cursor.fetchall() == [(True,)]:
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("worker never started")
+    start = time.monotonic()
+    try:
+        reader.read_all()
+    except (RuntimeError, pa.ArrowException) as exc:
+        assert "worker failed" in str(exc)
+    else:
+        raise AssertionError("disconnect appeared as EOF")
+    del reader
+    gc.collect()
+    wait_for_disconnect(cursor, start)
+
+
 def check(port, password, cursor):
     native = cx.ConnectionUrl(
         backend="postgresql", server="127.0.0.1", port=port, database="postgres",
@@ -115,6 +142,7 @@ def check(port, password, cursor):
     cursor.execute((scripts / "odbc_postgres.sql").read_text().split("drop table if exists cx_odbc_perf;")[0])
     qualify = runpy.run_path(str(scripts / "m2/oracle.py"))["qualify"]
     qualify("postgres", {"generic": url})
+    disconnect_during_stream(url, cursor)
     query = "SELECT amount, payload, label, missing FROM fixture"
     seed = [
         "CREATE TEMP TABLE fixture (amount numeric(38,10), payload bytea, label varchar(10), missing integer)",

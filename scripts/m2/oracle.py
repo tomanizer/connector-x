@@ -61,8 +61,9 @@ def check(data, kind, names, decimal):
     if kind == "arrow_stream":
         data = data.read_all()
     if kind == "pandas":
+        # pandas 3 uses NaN for missing strings. No floating columns in this fixture.
         labels = data.columns
-        rows = [tuple(None if v is pd.NA or v is pd.NaT else v for v in row)
+        rows = [tuple(None if pd.isna(v) else v for v in row)
                 for row in data.itertuples(index=False, name=None)]
     else:
         if kind == "polars":
