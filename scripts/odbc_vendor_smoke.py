@@ -116,8 +116,10 @@ def check(vendor, url):
 
         check_values(url, vendor)
         generic = "odbc:///?odbc_connect=" + quote(os.environ[vendor.upper()+"_ODBC_CONN"], safe="")
-        qualify = runpy.run_path(str(Path(__file__).parent / "m2/oracle.py"))["qualify"]
-        qualify(vendor, {"generic": generic, "dedicated": url})
+        oracle = runpy.run_path(str(Path(__file__).parent / "m2/oracle.py"))
+        oracle["qualify"](vendor, {"generic": generic, "dedicated": url})
+        oracle["baseline"](vendor, os.environ[vendor.upper()+"_ODBC_CONN"], db)
+        gc.collect()
         wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
         # Keep the observer in autocommit. FreeTDS cannot switch modes

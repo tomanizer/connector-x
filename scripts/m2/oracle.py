@@ -106,5 +106,47 @@ def qualify(db, routes):
                         "schema", "timestamp", "labels", "sequence", "multiplicity") else "read"
                     print(f"M2_FAIL {db} {route} {case} {kind} {reason}", flush=True)
     print(f"M2_V1 {db} {digest} total={total} failed={failures} skipped=0", flush=True)
-    if failures or not total:
+    if failures or total != {"db2": 72, "sybase": 88, "postgres": 48}[db]:
         raise ValueError("qualification incomplete")
+
+
+def baseline(db, raw, connection):
+    """Compare independent clients. Retain rejected cases and never time them."""
+    from contextlib import closing
+    import arrow_odbc
+    import polars as pl
+    import pyarrow as pa
+
+    for client in ("pyodbc", "arrow_odbc", "polars_odbc"):
+        outcomes = []
+        for _, sql, expected, names, decimal in cases(db):
+            actual = []
+            reason = "R"
+            try:
+                for part in [sql] if isinstance(sql, str) else sql:
+                    if client == "pyodbc":
+                        with closing(connection.cursor()) as cursor:
+                            cursor.execute(part)
+                            if [c[0].lower() for c in cursor.description] != names:
+                                raise ValueError("labels")
+                            if decimal and cursor.description[names.index("amount")][4:6] != decimal:
+                                raise ValueError("schema")
+                            actual.extend(tuple(row) for row in cursor.fetchall())
+                    elif client == "arrow_odbc":
+                        batches = arrow_odbc.read_arrow_batches_from_odbc(
+                            query=part, connection_string=raw, batch_size=4096,
+                            query_timeout_sec=10)
+                        table = pa.Table.from_batches(batches, schema=batches.schema)
+                        del batches
+                        actual.extend(check(table, "arrow", names, decimal))
+                    else:
+                        frame = pl.read_database(part, raw, batch_size=4096)
+                        actual.extend(check(frame, "polars", names, decimal))
+                reason = "V"
+                compare(expected, actual, isinstance(sql, str))
+                outcomes.append("P")
+            except Exception as exc:
+                if type(exc) is ValueError and str(exc) in ("labels", "schema", "timestamp"):
+                    reason = "S"
+                outcomes.append(reason)
+        print(f"M2_ALT {db} {client} {''.join(outcomes)}", flush=True)

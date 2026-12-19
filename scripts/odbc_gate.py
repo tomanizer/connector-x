@@ -30,12 +30,6 @@ def run(target, features, minimum, live, selected=()):
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
-    for record in re.findall(
-            r"M2_(?:V1 (?:db2|sybase) [0-9a-f]{64} total=\d+ failed=\d+ skipped=0|"
-            r"FAIL (?:db2|sybase) (?:generic|dedicated) (?:ordered|empty|skew|d-?\d+) "
-            r"(?:arrow|arrow_stream|polars|pandas) (?:schema|labels|timestamp|sequence|multiplicity|read))$",
-            output, re.M):
-        print(record)
     matches = SUMMARY.findall(output)
     counts = tuple(map(int, matches[0])) if len(matches) == 1 else (0,) * 5
     passed, failed, ignored, measured, filtered = counts
@@ -43,6 +37,13 @@ def run(target, features, minimum, live, selected=()):
     line = (f"- {target} ({features}) expected >= {minimum}, passed {max(0, passed - skipped)}, "
             f"failed {failed}, ignored {ignored}, skipped {skipped}, filtered {filtered}")
     print(line)
+    for record in re.findall(
+            r"M2_ALT (?:db2|sybase) (?:pyodbc|arrow_odbc|polars_odbc) [PRSV]{9,11}$|"
+            r"M2_(?:V1 (?:db2|sybase) [0-9a-f]{64} total=\d+ failed=\d+ skipped=0|"
+            r"FAIL (?:db2|sybase) (?:generic|dedicated) (?:ordered|empty|skew|d-?\d+) "
+            r"(?:arrow|arrow_stream|polars|pandas) (?:schema|labels|timestamp|sequence|multiplicity|read))$",
+            output, re.M):
+        print(record)
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
             print(line, file=out)
