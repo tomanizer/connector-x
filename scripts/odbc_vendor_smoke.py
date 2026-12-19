@@ -49,10 +49,7 @@ def check_readers(url, vendor, sessions):
     table = "RISK_SCHEMA.RISK_RESULTS" if vendor == "db2" else "dbo.cx_odbc_partition_edge"
     query = (f"select cast('x' as varchar(1000)) as payload "
              f"from {table} a, {table} b, {table} c, {table} d")
-    # Trailing isolation clauses must remain separate on Db2. Otherwise
-    # its UNION ALL optimisation deliberately uses just one connection.
-    suffix = " with ur" if vendor == "db2" else ""
-    query += suffix
+    # Exercise eligible statements so an implicit union would fail the session check.
     reader = cx.read_sql(url + "&max_connections=16&query_timeout_secs=10",
                          [query] * 16, return_type="arrow_stream", batch_size=16)
     deadline = time.monotonic() + 15
@@ -68,7 +65,7 @@ def check_readers(url, vendor, sessions):
     gc.collect()
     drop = wait_empty(sessions, start)
 
-    reader = cx.read_sql(url + "&max_connections=1", ["select id from cx_odbc_edge" + suffix,
+    reader = cx.read_sql(url + "&max_connections=1", ["select id from cx_odbc_edge",
                          "select id from cx_missing_fixture"], return_type="arrow_stream", batch_size=1)
     start = time.monotonic()
     try:
@@ -116,6 +113,17 @@ def check(vendor, url):
         check_values(url, vendor)
         wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
+        if vendor == "db2":
+            for prefix, table in [("", "cx_odbc_edge"), ("with q as (select id from cx_odbc_edge) ", "q")]:
+                parts = [f"{prefix}select id from {table} where id <= 2",
+                         f"{prefix}select id from {table} where id = 1"]
+                for option in ("", "&db2_partition_mode=parallel", "&db2_partition_mode=union"):
+                    for kind in ("arrow", "arrow_stream"):
+                        result = cx.read_sql(url + option, parts, return_type=kind)
+                        if kind == "arrow_stream":
+                            result = result.read_all()
+                        assert sorted(result.column(0).to_pylist()) == [1, 1, 2]
+                        wait_empty(sessions, time.monotonic())
         # Keep the observer in autocommit. FreeTDS cannot switch modes
         # while the session counter still has an active result.
         with closing(pyodbc.connect(os.environ[vendor.upper() + "_ODBC_CONN"],
