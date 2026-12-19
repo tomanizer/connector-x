@@ -23,3 +23,27 @@ identity, ownership, licence and release plan.
 ongoing cost. Require [M2 qualification and comparison](evaluation.md)
 before funding simplification or preparing upstream submissions. Preserve
 the option to retain just the tests and benchmarks if alternatives suffice.
+
+## ADR 004 — Retain the tests and recommend archival after migration
+
+**Proposed on 19 December 2026, pending maintainer approval.** The fork
+maintainer owns migration and the decision. Revisit by 15 January 2027
+or sooner if the inputs or advisory list change. [M2 results](m2/results.md)
+establish no qualifying benefit for maintaining a three-driver fork.
+Do not fund M3 or M4. Preserve code, regression cases and study inputs.
+The PostgreSQL transport and small vendor compatibility results justify a
+migration trial. They do not establish production equivalence.
+
+Use upstream native PostgreSQL or Arrow ODBC for the tested shapes.
+Qualify an Arrow ODBC adapter on IBM CLI and FreeTDS with the same exact
+fixtures. Keep pyodbc for typed controls. Permit up to five engineer days
+for one migration check covering the remaining workload-specific risks.
+Escalate a reproducible unmet need for a separate decision. Consider a
+focused upstream contribution only by separate authority. Allow four
+engineer days per year to retain regressions, or eight for a thin adapter,
+against the original 24-day fork estimate. No spending is authorised here.
+
+Keep the fork intact until migration passes, licensing is confirmed for
+the intended use and the maintainer explicitly approves archival. Revert
+the affected PR through review if a change regresses. Preserve the M1
+tree, recovery tags and fetch-only upstream. Keep publication disabled.

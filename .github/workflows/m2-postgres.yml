@@ -7,6 +7,8 @@ on:
       - 'scripts/m2/study.sh'
       - 'scripts/m2/requirements.txt'
       - 'scripts/m2/test_compare.py'
+      - 'scripts/m2/report.py'
+      - 'docs/fork/m2/**'
       - '.github/workflows/m2-postgres.yml'
 permissions:
   contents: read
@@ -31,10 +33,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev pkg-config libssl-dev
-      - name: Verify inputs, qualify clients and measure
+      - name: Verify frozen results or run a fresh qualification and study
         id: study
-        run: bash scripts/m2/study.sh
+        run: |
+          set -euo pipefail
+          if [[ ! -f docs/fork/m2/raw.jsonl ]]; then
+            bash scripts/m2/study.sh
+            exit 0
+          fi
+          sha256sum --check docs/fork/m2/study.sha256
+          uv venv --python 3.11 .venv-m2
+          uv pip install --python .venv-m2/bin/python --only-binary :all: --no-deps -r scripts/m2/requirements.txt
+          .venv-m2/bin/python scripts/m2/test_compare.py
+          .venv-m2/bin/python scripts/m2/report.py docs/fork/m2 > "$RUNNER_TEMP/results.csv"
+          diff -u docs/fork/m2/results.csv "$RUNNER_TEMP/results.csv"
       - uses: actions/upload-artifact@v4
+        if: steps.study.outputs.report != ''
         with:
           name: synthetic-study
           path: ${{ steps.study.outputs.report }}
