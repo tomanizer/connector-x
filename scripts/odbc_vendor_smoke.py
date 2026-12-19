@@ -1,13 +1,14 @@
 """Check the installed wheel against the isolated Rust testcontainer, never a configured server."""
 from contextlib import closing
 import gc
+import runpy
 import os
 from pathlib import Path
 import resource
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from decimal import Decimal
 
 import connectorx as cx
@@ -114,6 +115,9 @@ def check(vendor, url):
             return cursor.execute(count).fetchone()[0] - baseline
 
         check_values(url, vendor)
+        generic = "odbc:///?odbc_connect=" + quote(os.environ[vendor.upper()+"_ODBC_CONN"], safe="")
+        qualify = runpy.run_path(str(Path(__file__).parent / "m2/oracle.py"))["qualify"]
+        qualify(vendor, {"generic": generic, "dedicated": url})
         wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
         # Keep the observer in autocommit. FreeTDS cannot switch modes

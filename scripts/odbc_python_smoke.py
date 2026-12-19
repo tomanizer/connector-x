@@ -1,5 +1,6 @@
 """Exercise an installed private wheel using a disposable loopback PostgreSQL."""
 import gc
+import runpy
 import os
 import resource
 import secrets
@@ -110,6 +111,10 @@ def check(port, password, cursor):
         username="postgres", password=password, driver="PostgreSQL Unicode",
         database_options={"max_connections": "1", "query_timeout_secs": "1", "lob_strategy": "piecewise"},
     )
+    scripts = Path(__file__).parent
+    cursor.execute((scripts / "odbc_postgres.sql").read_text().split("drop table if exists cx_odbc_perf;")[0])
+    qualify = runpy.run_path(str(scripts / "m2/oracle.py"))["qualify"]
+    qualify("postgres", {"generic": url})
     query = "SELECT amount, payload, label, missing FROM fixture"
     seed = [
         "CREATE TEMP TABLE fixture (amount numeric(38,10), payload bytea, label varchar(10), missing integer)",
