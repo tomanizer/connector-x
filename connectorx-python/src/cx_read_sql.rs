@@ -24,25 +24,19 @@ pub struct PyPartitionQuery {
     pub num: usize,
 }
 
-impl Into<PartitionQuery> for PyPartitionQuery {
-    fn into(self) -> PartitionQuery {
+impl From<PyPartitionQuery> for PartitionQuery {
+    fn from(val: PyPartitionQuery) -> Self {
         PartitionQuery::new(
-            self.query.as_str(),
-            self.column.as_str(),
-            self.min,
-            self.max,
-            self.num,
+            val.query.as_str(),
+            val.column.as_str(),
+            val.min,
+            val.max,
+            val.num,
         )
     }
 }
 
-fn is_odbc_family_source(source_type: &SourceType) -> bool {
-    matches!(
-        source_type,
-        SourceType::Odbc | SourceType::Db2 | SourceType::Sybase
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn read_sql<'py>(
     py: Python<'py>,
     conn: &str,
@@ -53,13 +47,14 @@ pub fn read_sql<'py>(
     pre_execution_queries: Option<Vec<String>>,
     kwargs: Option<&Bound<PyDict>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let source_conn = parse_source(conn, protocol).map_err(|e| ConnectorXPythonError::from(e))?;
+    let source_conn = parse_source(conn, protocol).map_err(ConnectorXPythonError::from)?;
     let (queries, origin_query) = match (queries, partition_query) {
         (Some(queries), None) => (queries.into_iter().map(CXQuery::Naked).collect(), None),
         (None, Some(part)) => {
             let origin_query = Some(part.query.clone());
-            let queries = partition(&part.into(), &source_conn)
-                .map_err(|e| ConnectorXPythonError::from(e))?;
+            let part: PartitionQuery = part.into();
+            let part = part.with_pre_execution_queries(pre_execution_queries.as_deref());
+            let queries = partition(&part, &source_conn).map_err(ConnectorXPythonError::from)?;
             (queries, origin_query)
         }
         (Some(_), Some(_)) => throw!(PyValueError::new_err(
@@ -111,4 +106,11 @@ pub fn read_sql<'py>(
             return_type
         ))),
     }
+}
+
+fn is_odbc_family_source(source_type: &SourceType) -> bool {
+    matches!(
+        source_type,
+        SourceType::Odbc | SourceType::Db2 | SourceType::Sybase
+    )
 }

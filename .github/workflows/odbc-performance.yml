@@ -31,9 +31,6 @@ on:
         description: Registered psqlODBC driver name
         required: false
         default: "PostgreSQL Unicode"
-  schedule:
-    - cron: "37 3 * * 1"
-
 permissions:
   contents: read
 

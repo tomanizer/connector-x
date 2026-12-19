@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 import urllib.parse
 from collections.abc import Iterator
 from importlib.metadata import version
@@ -13,6 +14,16 @@ from .connectorx import (
     read_sql2 as _read_sql2,
     get_meta as _get_meta,
 )
+
+try:
+    from .connectorx import (
+        get_mssql_driver as _get_mssql_driver,
+        set_mssql_driver as _set_mssql_driver,
+    )
+except ImportError:
+    # Built without the mssql source: no driver to switch.
+    _get_mssql_driver = None
+    _set_mssql_driver = None
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -49,6 +60,29 @@ _ODBC_FAMILY_SCHEMES = frozenset({"odbc", "db2", "sybase"})
 _RAW_ODBC_PREFIXES = ("driver=", "dsn=", "filedsn=", "database=")
 
 
+def _odbc_to_pandas(table: pa.Table) -> pd.DataFrame:
+    # Arrow otherwise promotes nullable integers to float64, losing bits above 2**53.
+    import pandas as pd
+    import pyarrow as pa
+
+    nullable = {
+        column.type
+        for column in table.columns
+        if column.null_count and pa.types.is_integer(column.type)
+    }
+    if not nullable:
+        return table.to_pandas(date_as_object=False, split_blocks=False)
+    dtypes = {
+        typ: pd.api.types.pandas_dtype(
+            ("UInt" if pa.types.is_unsigned_integer(typ) else "Int") + str(typ.bit_width)
+        )
+        for typ in nullable
+    }
+    return table.to_pandas(
+        date_as_object=False, split_blocks=False, types_mapper=dtypes.get
+    )
+
+
 def _is_odbc_family_conn(conn: str | ConnectionUrl) -> bool:
     if not isinstance(conn, str):
         return False
@@ -64,6 +98,8 @@ def _is_odbc_family_conn(conn: str | ConnectionUrl) -> bool:
 def rewrite_conn(
     conn: str | ConnectionUrl, protocol: Protocol | None = None
 ) -> tuple[str, Protocol]:
+    if isinstance(conn, str) and conn.lstrip().lower().startswith(_RAW_ODBC_PREFIXES):
+        return conn, protocol or "binary"
     if not protocol:
         # note: redshift/clickhouse are not compatible with the 'binary' protocol, and use other database
         # drivers to connect. set a compatible protocol and masquerade as the appropriate backend.
@@ -433,9 +469,7 @@ def read_sql(
                 partition_query=partition_query,
                 pre_execution_queries=pre_execution_queries,
             )
-            df = reconstruct_arrow(result).to_pandas(
-                date_as_object=False, split_blocks=False
-            )
+            df = _odbc_to_pandas(reconstruct_arrow(result))
         else:
             result = _read_sql(
                 conn,
@@ -541,41 +575,51 @@ def reconstruct_pandas(df_infos: _DataframeInfos) -> pd.DataFrame:
     block_infos = df_infos["block_infos"]
 
     nrows = data[0][0].shape[-1] if isinstance(data[0], tuple) else data[0].shape[-1]
-    blocks = []
+    arrays = []
     for binfo, block_data in zip(block_infos, data):
         if binfo.dt == 0:  # NumpyArray
-            blocks.append(
-                pd.core.internals.make_block(block_data, placement=binfo.cids)
-            )
+            arrays.append((block_data, binfo.cids))
         elif binfo.dt == 1:  # IntegerArray
-            blocks.append(
-                pd.core.internals.make_block(
+            arrays.append(
+                (
                     pd.core.arrays.IntegerArray(block_data[0], block_data[1]),
-                    placement=binfo.cids[0],
+                    binfo.cids[0],
                 )
             )
         elif binfo.dt == 2:  # BooleanArray
-            blocks.append(
-                pd.core.internals.make_block(
+            arrays.append(
+                (
                     pd.core.arrays.BooleanArray(block_data[0], block_data[1]),
-                    placement=binfo.cids[0],
+                    binfo.cids[0],
                 )
             )
         elif binfo.dt == 3:  # DatetimeArray (ns)
-            blocks.append(
-                pd.core.internals.make_block(
-                    pd.core.arrays.DatetimeArray._from_sequence(block_data), placement=binfo.cids
-                )
+            arrays.append(
+                (pd.core.arrays.DatetimeArray._from_sequence(block_data), binfo.cids)
             )
         elif binfo.dt == 4:  # DatetimeArray (us)
-            blocks.append(
-                pd.core.internals.make_block(
-                    pd.array(block_data, dtype="datetime64[us]"), placement=binfo.cids
-                )
-            )
+            arrays.append((pd.array(block_data, dtype="datetime64[us]"), binfo.cids))
         else:
             raise ValueError(f"unknown dt: {binfo.dt}")
 
+    try:
+        # pandas >= 3.1 deprecates make_block in favour of this public API
+        from pandas.api.internals import create_dataframe_from_blocks
+    except ImportError:
+        pass
+    else:
+        import numpy as np
+
+        return create_dataframe_from_blocks(
+            [
+                (arr, np.atleast_1d(np.asarray(cids, dtype=np.intp)))
+                for arr, cids in arrays
+            ],
+            index=pd.RangeIndex(start=0, stop=nrows, step=1),
+            columns=pd.Index(headers),
+        )
+
+    blocks = [pd.core.internals.make_block(arr, placement=cids) for arr, cids in arrays]
     block_manager = pd.core.internals.BlockManager(
         blocks, [pd.Index(headers), pd.RangeIndex(start=0, stop=nrows, step=1)]
     )
@@ -811,3 +855,45 @@ class ConnectionUrl(Generic[_BackendT], str):
             if database_options:
                 connection += "?" + urllib.parse.urlencode(database_options)
         return super().__new__(cls, connection)
+
+
+class _ConnectorXModule(sys.modules[__name__].__class__):
+    """
+    Module subclass that backs the ``connectorx.mssql_driver`` property (see
+    sfu-db/connector-x#942 Phase 3). Prebuilt wheels bundle both the
+    ``tiberius`` and ``mssql-tds`` MSSQL backends; this property is the
+    supported way for a Python user to switch between them at runtime,
+    without rebuilding from source or picking a Cargo feature.
+    """
+
+    @property
+    def mssql_driver(self) -> str:
+        """
+        The MSSQL wire-protocol driver ConnectorX currently uses:
+        ``"mssql-tds"`` (the default) or ``"tiberius"``.
+
+        Only affects `MsSQLSource`s created *after* the assignment; reads
+        already in progress keep using whichever driver they started with.
+
+        >>> import connectorx as cx
+        >>> cx.mssql_driver
+        'mssql-tds'
+        >>> cx.mssql_driver = "tiberius"
+        """
+        if _get_mssql_driver is None:
+            raise RuntimeError(
+                "this connectorx build does not include the mssql source"
+            )
+        return _get_mssql_driver()
+
+    @mssql_driver.setter
+    def mssql_driver(self, value: str) -> None:
+        if _set_mssql_driver is None:
+            raise RuntimeError(
+                "this connectorx build does not include the mssql source"
+            )
+        _set_mssql_driver(value)
+
+
+sys.modules[__name__].__class__ = _ConnectorXModule
+del _ConnectorXModule

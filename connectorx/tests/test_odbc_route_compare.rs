@@ -17,7 +17,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use connectorx::{
-    get_arrow::get_arrow,
+    get_arrow::{get_arrow, new_record_batch_iter},
     partition::{partition, PartitionQuery},
     prelude::*,
     sql::CXQuery,
@@ -100,8 +100,8 @@ fn test_db2_dedicated_and_generic_odbc_routes_match_basic_arrow() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some((dedicated, generic)) = db2_route_pair() else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 route comparison test: DB2_URL and DB2_GENERIC_ODBC_URL or DB2_ODBC_CONN are not set"
+        test_db::skip(
+            "skipping Db2 route comparison test: DB2_URL and DB2_GENERIC_ODBC_URL or DB2_ODBC_CONN are not set"
         );
         return;
     };
@@ -119,8 +119,8 @@ fn test_db2_dedicated_and_generic_odbc_partition_routes_match() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some((dedicated, generic)) = db2_route_pair() else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Db2 route partition comparison test: DB2_URL and DB2_GENERIC_ODBC_URL or DB2_ODBC_CONN are not set"
+        test_db::skip(
+            "skipping Db2 route partition comparison test: DB2_URL and DB2_GENERIC_ODBC_URL or DB2_ODBC_CONN are not set"
         );
         return;
     };
@@ -138,8 +138,8 @@ fn test_sybase_dedicated_and_generic_odbc_routes_match_basic_arrow() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some((dedicated, generic)) = sybase_route_pair() else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase route comparison test: SYBASE_URL and SYBASE_GENERIC_ODBC_URL or SYBASE_ODBC_CONN are not set"
+        test_db::skip(
+            "skipping Sybase route comparison test: SYBASE_URL and SYBASE_GENERIC_ODBC_URL or SYBASE_ODBC_CONN are not set"
         );
         return;
     };
@@ -157,8 +157,8 @@ fn test_sybase_dedicated_and_generic_odbc_partition_routes_match() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let Some((dedicated, generic)) = sybase_route_pair() else {
-        eprintln!(
-            "CONNECTORX_SKIP: skipping Sybase route partition comparison test: SYBASE_URL and SYBASE_GENERIC_ODBC_URL or SYBASE_ODBC_CONN are not set"
+        test_db::skip(
+            "skipping Sybase route partition comparison test: SYBASE_URL and SYBASE_GENERIC_ODBC_URL or SYBASE_ODBC_CONN are not set"
         );
         return;
     };
@@ -176,10 +176,17 @@ fn read_arrow(
     origin_query: Option<String>,
 ) -> Vec<RecordBatch> {
     let source_conn = parse_source(conn, None).unwrap();
-    get_arrow(&source_conn, origin_query, queries, None)
+    let table = get_arrow(&source_conn, origin_query.clone(), queries, None)
         .unwrap()
         .arrow()
-        .unwrap()
+        .unwrap();
+    let mut reader = new_record_batch_iter(&source_conn, origin_query, queries, 1, None).unwrap();
+    reader.prepare();
+    let stream = std::iter::from_fn(|| reader.next_batch())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_arrow_equivalent(&table, &stream);
+    table
 }
 
 fn read_partitioned_arrow(
@@ -191,10 +198,7 @@ fn read_partitioned_arrow(
     let part = PartitionQuery::new(query.as_str(), partition_on, None, None, 2);
     let queries = partition(&part, &source_conn).unwrap();
     assert_eq!(queries.len(), 2);
-    get_arrow(&source_conn, Some(query.to_string()), &queries, None)
-        .unwrap()
-        .arrow()
-        .unwrap()
+    read_arrow(conn, &queries, Some(query.to_string()))
 }
 
 fn assert_arrow_equivalent(left: &[RecordBatch], right: &[RecordBatch]) {

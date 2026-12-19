@@ -421,7 +421,7 @@ impl OdbcTypePolicy for OdbcTypeSystem {
                 max_bytes: max_str_len,
             },
             OdbcTypeSystem::Date(_) => BufferDesc::Date { nullable },
-            OdbcTypeSystem::Time(_) => BufferDesc::Time { nullable },
+            OdbcTypeSystem::Time(_) => BufferDesc::Text { max_str_len: 32 },
             OdbcTypeSystem::Timestamp(_) => BufferDesc::Timestamp { nullable },
         }
     }
@@ -470,6 +470,7 @@ pub(crate) fn fetch_i64_pair(
     query: &str,
     column_name: &str,
     execution_options: OdbcExecutionOptions,
+    pre: Option<&[String]>,
 ) -> Result<(i64, i64), OdbcSourceError> {
     odbc_core::fetch_i64_pair::<OdbcSourceError>(
         conn,
@@ -477,6 +478,7 @@ pub(crate) fn fetch_i64_pair(
         OdbcTypeSystem::source_name(),
         column_name,
         execution_options,
+        pre,
     )
 }
 

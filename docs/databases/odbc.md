@@ -1,6 +1,6 @@
 # ODBC
 
-> **Experimental fork.** Validate vendor SQL before partitioning. Driver metadata can exceed configured buffer sizes. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
+> **Experimental fork.** Validate vendor SQL before partitioning. Reported widths can trigger smaller batches. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
 
 ## Protocols
 
@@ -172,19 +172,19 @@ ConnectorX uses the process-wide ODBC environment provided by `odbc-api` and sha
 
 For `return_type="arrow"` and `return_type="arrow_stream"`, `pre_execution_query` statements are executed on each ODBC connection before ConnectorX runs metadata discovery or a partition query fetch. This supports session settings and temp objects used by the selected query. Partition-range discovery runs before the Arrow read path, so provide an explicit `partition_range` when range discovery also depends on session-local pre-execution setup.
 
-For `return_type="arrow_stream"`, ConnectorX uses a bounded producer queue instead of buffering every fetched batch. The queue capacity is two `RecordBatch` values per permitted active ODBC connection, capped at 64 batches, so resident stream memory is driven by `batch_size`, selected column widths, and `max_connections`. Dropping the Python/Rust iterator cancels the stream producers; an in-flight ODBC fetch may still run until the driver returns or `query_timeout_secs` fires.
+For `return_type="arrow_stream"`, ConnectorX uses a bounded producer queue instead of buffering every fetched batch. The queue capacity is two `RecordBatch` values per permitted active ODBC connection, capped at four batches, so resident stream memory is driven by `batch_size`, selected column widths, and `max_connections`. Dropping the Python/Rust iterator cancels the stream producers; an in-flight ODBC fetch may still run until the driver returns or `query_timeout_secs` fires.
 
 Tuning environment variables:
 
 * `ODBC_BATCH_SIZE`: rows per ODBC block fetch. Defaults to `1024`. Recommended range is `1024` to `16384`; hard maximum is `65536`.
 * `ODBC_MAX_STR_LEN`: fallback width for ODBC text and binary buffers. Defaults to `1024`. Hard maximum is `67108864` bytes.
-* `ODBC_MAX_CONNECTIONS`: maximum active ODBC connections per source instance. Defaults to the number of partition queries, with a minimum of `1`.
+* `ODBC_MAX_CONNECTIONS`: maximum active ODBC connections per source instance. Defaults to the partition count with a minimum of `1`. All settings are capped at eight.
 * `ODBC_LOGIN_TIMEOUT_SECS`: ODBC login timeout in seconds. Unset by default.
 * `ODBC_QUERY_TIMEOUT_SECS`: ODBC statement timeout in seconds. Unset by default.
 * `ODBC_LOB_STRATEGY`: `bounded` by default. Set to `piecewise` to fetch detected long or unknown-size text/binary columns with `SQLGetData` on Arrow table/stream reads.
 * `ODBC_TYPE_FALLBACK_TO_VARCHAR`: when `true`, map unknown or vendor-specific ODBC types to `String` instead of returning an error. Defaults to `false`.
 
-`ODBC_BATCH_SIZE * ODBC_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. Driver-reported widths can exceed this budget (see [#127](https://github.com/tomanizer/connector-x/issues/127)). If a workload needs very large text, binary, or LOB cells, lower `ODBC_BATCH_SIZE` when raising `ODBC_MAX_STR_LEN`.
+`ODBC_BATCH_SIZE * ODBC_MAX_STR_LEN` must not exceed `268435456` bytes, a check on configured values only. The [staging allocator](../fork/m1.md) also checks resolved driver widths, indicators and terminators against a 64 MiB aggregate rowset limit. It lowers the row count or rejects an oversized row. Piecewise reads have a 64 MiB payload budget including cell allowances. If a workload needs very large text, binary, or LOB cells, lower `ODBC_BATCH_SIZE` when raising `ODBC_MAX_STR_LEN`.
 
 For URL-style generic ODBC, `max_connections=N`, `login_timeout_secs=N`, `query_timeout_secs=N`, and `lob_strategy=bounded|piecewise` override the matching environment variables for that source instance and are not passed through to the ODBC driver.
 

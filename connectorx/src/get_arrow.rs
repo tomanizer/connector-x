@@ -1,5 +1,13 @@
-#[allow(unused_imports)]
-use crate::arrow_batch_iter::{ArrowBatchIter, ErrorRecordBatchIterator, RecordBatchIterator};
+#[cfg(any(
+    feature = "src_postgres",
+    feature = "src_mysql",
+    feature = "src_sqlite",
+    feature = "src_mssql_common",
+    feature = "src_oracle",
+    feature = "src_bigquery",
+    feature = "src_clickhouse",
+))]
+use crate::arrow_batch_iter::ArrowBatchIter;
 #[cfg(feature = "src_mysql")]
 use crate::sources::mysql::{BinaryProtocol as MySQLBinaryProtocol, TextProtocol};
 #[cfg(feature = "src_postgres")]
@@ -7,7 +15,7 @@ use crate::sources::postgres::{
     rewrite_tls_args, BinaryProtocol as PgBinaryProtocol, CSVProtocol, CursorProtocol,
     SimpleProtocol,
 };
-use crate::{prelude::*, sql::CXQuery};
+use crate::{arrow_batch_iter::RecordBatchIterator, prelude::*, sql::CXQuery};
 use fehler::{throw, throws};
 use log::debug;
 #[cfg(feature = "src_postgres")]
@@ -17,13 +25,8 @@ use postgres_openssl::MakeTlsConnector;
 #[allow(unused_imports)]
 use std::sync::Arc;
 
-#[allow(
-    unreachable_code,
-    unreachable_patterns,
-    unused_assignments,
-    unused_variables,
-    unused_mut
-)]
+/// Run `queries` against `source_conn` and collect the result in an [`ArrowDestination`].
+#[allow(unreachable_code, unreachable_patterns, unused_variables, unused_mut)]
 #[throws(ConnectorXOutError)]
 pub fn get_arrow(
     source_conn: &SourceConn,
@@ -161,7 +164,11 @@ pub fn get_arrow(
                     dispatcher.set_pre_execution_queries(pre_execution_queries);
                     dispatcher.run()?;
                 }
-                _ => unimplemented!("{} protocol not supported", protocol),
+                _ => throw!(ConnectorXOutError::protocol_not_supported(
+                    protocol,
+                    SourceType::Postgres,
+                    &["binary", "csv", "cursor", "simple"]
+                )),
             }
         }
         #[cfg(feature = "src_mysql")]
@@ -191,7 +198,11 @@ pub fn get_arrow(
                 dispatcher.set_pre_execution_queries(pre_execution_queries);
                 dispatcher.run()?;
             }
-            _ => unimplemented!("{} protocol not supported", protocol),
+            _ => throw!(ConnectorXOutError::protocol_not_supported(
+                protocol,
+                SourceType::MySQL,
+                &["binary", "text"]
+            )),
         },
         #[cfg(feature = "src_sqlite")]
         SourceType::SQLite => {
@@ -206,7 +217,7 @@ pub fn get_arrow(
             );
             dispatcher.run()?;
         }
-        #[cfg(feature = "src_mssql")]
+        #[cfg(feature = "src_mssql_common")]
         SourceType::MsSQL => {
             let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
             let source = MsSQLSource::new(rt, &source_conn.conn[..], queries.len())?;
@@ -220,7 +231,7 @@ pub fn get_arrow(
         }
         #[cfg(feature = "src_sybase")]
         SourceType::Sybase => {
-            destination = crate::sources::sybase::sybase_get_arrow(
+            return crate::sources::sybase::sybase_get_arrow(
                 &source_conn.conn,
                 origin_query,
                 queries,
@@ -229,7 +240,7 @@ pub fn get_arrow(
         }
         #[cfg(feature = "src_db2")]
         SourceType::Db2 => {
-            destination = crate::sources::db2::db2_get_arrow(
+            return crate::sources::db2::db2_get_arrow(
                 &source_conn.conn,
                 origin_query,
                 queries,
@@ -238,7 +249,7 @@ pub fn get_arrow(
         }
         #[cfg(feature = "src_odbc")]
         SourceType::Odbc => {
-            destination = crate::sources::odbc::odbc_get_arrow(
+            return crate::sources::odbc::odbc_get_arrow(
                 &source_conn.conn,
                 origin_query,
                 queries,
@@ -301,295 +312,36 @@ pub fn get_arrow(
     destination
 }
 
-#[allow(unreachable_code, unreachable_patterns, unused_variables, unused_mut)]
+/// Run `queries` against `source_conn` and return an iterator yielding record batches of at most `batch_size` rows.
+// With no source feature enabled, only the `_` arm is compiled: the arguments go unused and the
+// match always throws.
+#[cfg_attr(
+    not(any(
+        feature = "src_postgres",
+        feature = "src_mysql",
+        feature = "src_sqlite",
+        feature = "src_mssql_common",
+        feature = "src_oracle",
+        feature = "src_bigquery",
+        feature = "src_clickhouse",
+    )),
+    allow(unused_variables, unreachable_code)
+)]
+#[throws(ConnectorXOutError)]
 pub fn new_record_batch_iter(
     source_conn: &SourceConn,
     origin_query: Option<String>,
     queries: &[CXQuery<String>],
     batch_size: usize,
+    // The ODBC-family, Postgres and MySQL record batch iterators run pre-execution queries.
+    #[cfg_attr(
+        not(any(feature = "src_postgres", feature = "src_mysql")),
+        allow(unused_variables)
+    )]
     pre_execution_queries: Option<&[String]>,
 ) -> Box<dyn RecordBatchIterator> {
-    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
-    let protocol = source_conn.proto.as_str();
-    debug!("Protocol: {}", protocol);
+    debug!("Protocol: {}", source_conn.proto);
 
-    match source_conn.ty {
-        #[cfg(feature = "src_postgres")]
-        SourceType::Postgres => {
-            let (config, tls) = rewrite_tls_args(&source_conn.conn).unwrap();
-            match (protocol, tls) {
-                ("csv", Some(tls_conn)) => {
-                    let mut source = PostgresSource::<CSVProtocol, MakeTlsConnector>::new(
-                        config,
-                        tls_conn,
-                        queries.len(),
-                    )
-                    .unwrap();
-
-                    source.set_pre_execution_queries(pre_execution_queries);
-
-                    let batch_iter =
-                        ArrowBatchIter::<
-                            _,
-                            PostgresArrowStreamTransport<CSVProtocol, MakeTlsConnector>,
-                        >::new(source, destination, origin_query, queries)
-                        .unwrap();
-                    return Box::new(batch_iter);
-                }
-                ("csv", None) => {
-                    let mut source =
-                        PostgresSource::<CSVProtocol, NoTls>::new(config, NoTls, queries.len())
-                            .unwrap();
-
-                    source.set_pre_execution_queries(pre_execution_queries);
-
-                    let batch_iter = ArrowBatchIter::<
-                        _,
-                        PostgresArrowStreamTransport<CSVProtocol, NoTls>,
-                    >::new(
-                        source, destination, origin_query, queries
-                    )
-                    .unwrap();
-                    return Box::new(batch_iter);
-                }
-                ("binary", Some(tls_conn)) => {
-                    let mut source = PostgresSource::<PgBinaryProtocol, MakeTlsConnector>::new(
-                        config,
-                        tls_conn,
-                        queries.len(),
-                    )
-                    .unwrap();
-
-                    source.set_pre_execution_queries(pre_execution_queries);
-
-                    let batch_iter =
-                        ArrowBatchIter::<
-                            _,
-                            PostgresArrowStreamTransport<PgBinaryProtocol, MakeTlsConnector>,
-                        >::new(source, destination, origin_query, queries)
-                        .unwrap();
-                    return Box::new(batch_iter);
-                }
-                ("binary", None) => {
-                    let mut source = PostgresSource::<PgBinaryProtocol, NoTls>::new(
-                        config,
-                        NoTls,
-                        queries.len(),
-                    )
-                    .unwrap();
-
-                    source.set_pre_execution_queries(pre_execution_queries);
-
-                    let batch_iter = ArrowBatchIter::<
-                        _,
-                        PostgresArrowStreamTransport<PgBinaryProtocol, NoTls>,
-                    >::new(
-                        source, destination, origin_query, queries
-                    )
-                    .unwrap();
-                    return Box::new(batch_iter);
-                }
-                ("cursor", Some(tls_conn)) => {
-                    let mut source = PostgresSource::<CursorProtocol, MakeTlsConnector>::new(
-                        config,
-                        tls_conn,
-                        queries.len(),
-                    )
-                    .unwrap();
-
-                    source.set_pre_execution_queries(pre_execution_queries);
-
-                    let batch_iter =
-                        ArrowBatchIter::<
-                            _,
-                            PostgresArrowStreamTransport<CursorProtocol, MakeTlsConnector>,
-                        >::new(source, destination, origin_query, queries)
-                        .unwrap();
-                    return Box::new(batch_iter);
-                }
-                ("cursor", None) => {
-                    let mut source =
-                        PostgresSource::<CursorProtocol, NoTls>::new(config, NoTls, queries.len())
-                            .unwrap();
-
-                    source.set_pre_execution_queries(pre_execution_queries);
-
-                    let batch_iter = ArrowBatchIter::<
-                        _,
-                        PostgresArrowStreamTransport<CursorProtocol, NoTls>,
-                    >::new(
-                        source, destination, origin_query, queries
-                    )
-                    .unwrap();
-                    return Box::new(batch_iter);
-                }
-                _ => unimplemented!("{} protocol not supported", protocol),
-            }
-        }
-        #[cfg(feature = "src_mysql")]
-        SourceType::MySQL => match protocol {
-            "binary" => {
-                let mut source =
-                    MySQLSource::<MySQLBinaryProtocol>::new(&source_conn.conn[..], queries.len())
-                        .unwrap();
-
-                source.set_pre_execution_queries(pre_execution_queries);
-
-                let batch_iter =
-                    ArrowBatchIter::<_, MySQLArrowStreamTransport<MySQLBinaryProtocol>>::new(
-                        source,
-                        destination,
-                        origin_query,
-                        queries,
-                    )
-                    .unwrap();
-                return Box::new(batch_iter);
-            }
-            "text" => {
-                let mut source =
-                    MySQLSource::<TextProtocol>::new(&source_conn.conn[..], queries.len()).unwrap();
-
-                source.set_pre_execution_queries(pre_execution_queries);
-
-                let batch_iter = ArrowBatchIter::<_, MySQLArrowStreamTransport<TextProtocol>>::new(
-                    source,
-                    destination,
-                    origin_query,
-                    queries,
-                )
-                .unwrap();
-                return Box::new(batch_iter);
-            }
-            _ => unimplemented!("{} protocol not supported", protocol),
-        },
-        #[cfg(feature = "src_sqlite")]
-        SourceType::SQLite => {
-            // remove the first "sqlite://" manually since url.path is not correct for windows
-            let path = &source_conn.conn.as_str()[9..];
-            let source = SQLiteSource::new(path, queries.len()).unwrap();
-            let batch_iter = ArrowBatchIter::<_, SQLiteArrowStreamTransport>::new(
-                source,
-                destination,
-                origin_query,
-                queries,
-            )
-            .unwrap();
-            return Box::new(batch_iter);
-        }
-        #[cfg(feature = "src_mssql")]
-        SourceType::MsSQL => {
-            let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
-            let source = MsSQLSource::new(rt, &source_conn.conn[..], queries.len()).unwrap();
-            let batch_iter = ArrowBatchIter::<_, MsSQLArrowStreamTransport>::new(
-                source,
-                destination,
-                origin_query,
-                queries,
-            )
-            .unwrap();
-            return Box::new(batch_iter);
-        }
-        #[cfg(feature = "src_sybase")]
-        SourceType::Sybase => {
-            return crate::sources::sybase::sybase_record_batch_iter(
-                &source_conn.conn,
-                origin_query,
-                queries,
-                batch_size,
-                pre_execution_queries,
-            )
-            .unwrap_or_else(|error| {
-                Box::new(ErrorRecordBatchIterator::new(ConnectorXError::Other(
-                    anyhow::anyhow!("failed to create Sybase Arrow record batch iterator: {error}"),
-                )))
-            });
-        }
-        #[cfg(feature = "src_db2")]
-        SourceType::Db2 => {
-            return crate::sources::db2::db2_record_batch_iter(
-                &source_conn.conn,
-                origin_query,
-                queries,
-                batch_size,
-                pre_execution_queries,
-            )
-            .unwrap_or_else(|error| {
-                Box::new(ErrorRecordBatchIterator::new(ConnectorXError::Other(
-                    anyhow::anyhow!("failed to create Db2 Arrow record batch iterator: {error}"),
-                )))
-            });
-        }
-        #[cfg(feature = "src_odbc")]
-        SourceType::Odbc => {
-            return crate::sources::odbc::odbc_record_batch_iter(
-                &source_conn.conn,
-                origin_query,
-                queries,
-                batch_size,
-                pre_execution_queries,
-            )
-            .unwrap_or_else(|error| {
-                Box::new(ErrorRecordBatchIterator::new(ConnectorXError::Other(
-                    anyhow::anyhow!("failed to create ODBC Arrow record batch iterator: {error}"),
-                )))
-            });
-        }
-        #[cfg(feature = "src_oracle")]
-        SourceType::Oracle => {
-            let source = OracleSource::new(&source_conn.conn[..], queries.len()).unwrap();
-            let batch_iter = ArrowBatchIter::<_, OracleArrowStreamTransport>::new(
-                source,
-                destination,
-                origin_query,
-                queries,
-            )
-            .unwrap();
-            return Box::new(batch_iter);
-        }
-        #[cfg(feature = "src_bigquery")]
-        SourceType::BigQuery => {
-            let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
-            let source = BigQuerySource::new(rt, &source_conn.conn[..]).unwrap();
-            let batch_iter = ArrowBatchIter::<_, BigQueryArrowStreamTransport>::new(
-                source,
-                destination,
-                origin_query,
-                queries,
-            )
-            .unwrap();
-            return Box::new(batch_iter);
-        }
-        #[cfg(feature = "src_clickhouse")]
-        SourceType::ClickHouse => {
-            let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
-            let source = ClickHouseSource::new(rt, &source_conn.conn[..]).unwrap();
-            let batch_iter = ArrowBatchIter::<_, ClickHouseArrowStreamTransport>::new(
-                source,
-                destination,
-                origin_query,
-                queries,
-            )
-            .unwrap();
-            return Box::new(batch_iter);
-        }
-        _ => {}
-    }
-    Box::new(ErrorRecordBatchIterator::new(ConnectorXError::Other(
-        anyhow::anyhow!(
-            "source {:?} not supported for Arrow record batch iteration",
-            source_conn.ty
-        ),
-    )))
-}
-
-#[allow(unreachable_code, unreachable_patterns, unused_variables, unused_mut)]
-pub fn new_record_batch_iter_result(
-    source_conn: &SourceConn,
-    origin_query: Option<String>,
-    queries: &[CXQuery<String>],
-    batch_size: usize,
-    pre_execution_queries: Option<&[String]>,
-) -> Result<Box<dyn RecordBatchIterator>, ConnectorXOutError> {
     match source_conn.ty {
         #[cfg(feature = "src_sybase")]
         SourceType::Sybase => crate::sources::sybase::sybase_record_batch_iter(
@@ -598,7 +350,7 @@ pub fn new_record_batch_iter_result(
             queries,
             batch_size,
             pre_execution_queries,
-        ),
+        )?,
         #[cfg(feature = "src_db2")]
         SourceType::Db2 => crate::sources::db2::db2_record_batch_iter(
             &source_conn.conn,
@@ -606,7 +358,7 @@ pub fn new_record_batch_iter_result(
             queries,
             batch_size,
             pre_execution_queries,
-        ),
+        )?,
         #[cfg(feature = "src_odbc")]
         SourceType::Odbc => crate::sources::odbc::odbc_record_batch_iter(
             &source_conn.conn,
@@ -614,13 +366,390 @@ pub fn new_record_batch_iter_result(
             queries,
             batch_size,
             pre_execution_queries,
-        ),
-        _ => Ok(new_record_batch_iter(
+        )?,
+        #[cfg(feature = "src_postgres")]
+        SourceType::Postgres => postgres_record_batch_iter(
             source_conn,
             origin_query,
             queries,
             batch_size,
             pre_execution_queries,
+        )?,
+        #[cfg(feature = "src_mysql")]
+        SourceType::MySQL => mysql_record_batch_iter(
+            source_conn,
+            origin_query,
+            queries,
+            batch_size,
+            pre_execution_queries,
+        )?,
+        #[cfg(feature = "src_sqlite")]
+        SourceType::SQLite => {
+            sqlite_record_batch_iter(source_conn, origin_query, queries, batch_size)?
+        }
+        #[cfg(feature = "src_mssql_common")]
+        SourceType::MsSQL => {
+            mssql_record_batch_iter(source_conn, origin_query, queries, batch_size)?
+        }
+        #[cfg(feature = "src_oracle")]
+        SourceType::Oracle => {
+            oracle_record_batch_iter(source_conn, origin_query, queries, batch_size)?
+        }
+        #[cfg(feature = "src_bigquery")]
+        SourceType::BigQuery => {
+            bigquery_record_batch_iter(source_conn, origin_query, queries, batch_size)?
+        }
+        #[cfg(feature = "src_clickhouse")]
+        SourceType::ClickHouse => {
+            clickhouse_record_batch_iter(source_conn, origin_query, queries, batch_size)?
+        }
+        _ => throw!(ConnectorXOutError::SourceNotSupport(format!(
+            "{:?}",
+            source_conn.ty
+        ))),
+    }
+}
+
+/// [`new_record_batch_iter`] for Postgres, dispatched on protocol and TLS.
+#[cfg(feature = "src_postgres")]
+#[throws(ConnectorXOutError)]
+fn postgres_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+    pre_execution_queries: Option<&[String]>,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let protocol = source_conn.proto.as_str();
+    let (config, tls) = rewrite_tls_args(&source_conn.conn)?;
+    match (protocol, tls) {
+        ("csv", Some(tls_conn)) => {
+            let mut source = PostgresSource::<CSVProtocol, MakeTlsConnector>::new(
+                config,
+                tls_conn,
+                queries.len(),
+            )?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter = ArrowBatchIter::<
+                _,
+                PostgresArrowStreamTransport<CSVProtocol, MakeTlsConnector>,
+            >::new(source, destination, origin_query, queries)?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        ("csv", None) => {
+            let mut source =
+                PostgresSource::<CSVProtocol, NoTls>::new(config, NoTls, queries.len())?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter =
+                ArrowBatchIter::<_, PostgresArrowStreamTransport<CSVProtocol, NoTls>>::new(
+                    source,
+                    destination,
+                    origin_query,
+                    queries,
+                )?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        ("binary", Some(tls_conn)) => {
+            let mut source = PostgresSource::<PgBinaryProtocol, MakeTlsConnector>::new(
+                config,
+                tls_conn,
+                queries.len(),
+            )?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter = ArrowBatchIter::<
+                _,
+                PostgresArrowStreamTransport<PgBinaryProtocol, MakeTlsConnector>,
+            >::new(source, destination, origin_query, queries)?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        ("binary", None) => {
+            let mut source =
+                PostgresSource::<PgBinaryProtocol, NoTls>::new(config, NoTls, queries.len())?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter = ArrowBatchIter::<
+                _,
+                PostgresArrowStreamTransport<PgBinaryProtocol, NoTls>,
+            >::new(source, destination, origin_query, queries)?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        ("cursor", Some(tls_conn)) => {
+            let mut source = PostgresSource::<CursorProtocol, MakeTlsConnector>::new(
+                config,
+                tls_conn,
+                queries.len(),
+            )?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter = ArrowBatchIter::<
+                _,
+                PostgresArrowStreamTransport<CursorProtocol, MakeTlsConnector>,
+            >::new(source, destination, origin_query, queries)?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        ("cursor", None) => {
+            let mut source =
+                PostgresSource::<CursorProtocol, NoTls>::new(config, NoTls, queries.len())?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter = ArrowBatchIter::<
+                _,
+                PostgresArrowStreamTransport<CursorProtocol, NoTls>,
+            >::new(source, destination, origin_query, queries)?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        _ => throw!(ConnectorXOutError::protocol_not_supported(
+            protocol,
+            SourceType::Postgres,
+            &["binary", "csv", "cursor"]
         )),
+    }
+}
+
+/// [`new_record_batch_iter`] for MySQL, dispatched on protocol.
+#[cfg(feature = "src_mysql")]
+#[throws(ConnectorXOutError)]
+fn mysql_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+    pre_execution_queries: Option<&[String]>,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let protocol = source_conn.proto.as_str();
+    match protocol {
+        "binary" => {
+            let mut source =
+                MySQLSource::<MySQLBinaryProtocol>::new(&source_conn.conn[..], queries.len())?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter =
+                ArrowBatchIter::<_, MySQLArrowStreamTransport<MySQLBinaryProtocol>>::new(
+                    source,
+                    destination,
+                    origin_query,
+                    queries,
+                )?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        "text" => {
+            let mut source =
+                MySQLSource::<TextProtocol>::new(&source_conn.conn[..], queries.len())?;
+
+            source.set_pre_execution_queries(pre_execution_queries);
+
+            let batch_iter = ArrowBatchIter::<_, MySQLArrowStreamTransport<TextProtocol>>::new(
+                source,
+                destination,
+                origin_query,
+                queries,
+            )?;
+            let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+            iter
+        }
+        _ => throw!(ConnectorXOutError::protocol_not_supported(
+            protocol,
+            SourceType::MySQL,
+            &["binary", "text"]
+        )),
+    }
+}
+
+/// [`new_record_batch_iter`] for SQLite.
+#[cfg(feature = "src_sqlite")]
+#[throws(ConnectorXOutError)]
+fn sqlite_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    // remove the first "sqlite://" manually since url.path is not correct for windows
+    let path = &source_conn.conn.as_str()[9..];
+    let source = SQLiteSource::new(path, queries.len())?;
+    let batch_iter = ArrowBatchIter::<_, SQLiteArrowStreamTransport>::new(
+        source,
+        destination,
+        origin_query,
+        queries,
+    )?;
+    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    iter
+}
+
+/// [`new_record_batch_iter`] for SQL Server.
+#[cfg(feature = "src_mssql_common")]
+#[throws(ConnectorXOutError)]
+fn mssql_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
+    let source = MsSQLSource::new(rt, &source_conn.conn[..], queries.len())?;
+    let batch_iter = ArrowBatchIter::<_, MsSQLArrowStreamTransport>::new(
+        source,
+        destination,
+        origin_query,
+        queries,
+    )?;
+    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    iter
+}
+
+/// [`new_record_batch_iter`] for Oracle.
+#[cfg(feature = "src_oracle")]
+#[throws(ConnectorXOutError)]
+fn oracle_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let source = OracleSource::new(&source_conn.conn[..], queries.len())?;
+    let batch_iter = ArrowBatchIter::<_, OracleArrowStreamTransport>::new(
+        source,
+        destination,
+        origin_query,
+        queries,
+    )?;
+    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    iter
+}
+
+/// [`new_record_batch_iter`] for BigQuery.
+#[cfg(feature = "src_bigquery")]
+#[throws(ConnectorXOutError)]
+fn bigquery_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
+    let source = BigQuerySource::new(rt, &source_conn.conn[..])?;
+    let batch_iter = ArrowBatchIter::<_, BigQueryArrowStreamTransport>::new(
+        source,
+        destination,
+        origin_query,
+        queries,
+    )?;
+    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    iter
+}
+
+/// [`new_record_batch_iter`] for ClickHouse.
+#[cfg(feature = "src_clickhouse")]
+#[throws(ConnectorXOutError)]
+fn clickhouse_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+) -> Box<dyn RecordBatchIterator> {
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("Failed to create runtime"));
+    let source = ClickHouseSource::new(rt, &source_conn.conn[..])?;
+    let batch_iter = ArrowBatchIter::<_, ClickHouseArrowStreamTransport>::new(
+        source,
+        destination,
+        origin_query,
+        queries,
+    )?;
+    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    iter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source_router::SourceConn;
+
+    /// Fails with the error for an unsupported `protocol`, before any
+    /// connection is attempted (nothing listens on port 1).
+    fn assert_protocol_rejected(url: &str, protocol: &str, db: &str, supported: &str) {
+        let mut conn = SourceConn::try_from(url).unwrap();
+        conn.set_protocol(protocol);
+        let queries = [CXQuery::naked("SELECT 1")];
+        let expected = format!(
+            "Protocol \"{protocol}\" is not supported for {db}; supported protocols: {supported}."
+        );
+
+        let err = get_arrow(&conn, None, &queries, None).err().unwrap();
+        assert!(matches!(
+            err,
+            ConnectorXOutError::ProtocolNotSupported { .. }
+        ));
+        assert_eq!(err.to_string(), expected);
+
+        let err = new_record_batch_iter(&conn, None, &queries, 1024, None)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ConnectorXOutError::ProtocolNotSupported { .. }
+        ));
+        // The record batch iterator has no `simple` protocol for Postgres.
+        assert!(err
+            .to_string()
+            .starts_with(&format!("Protocol \"{protocol}\"")));
+    }
+
+    #[cfg(feature = "src_postgres")]
+    #[test]
+    fn unsupported_postgres_protocol_is_an_error() {
+        assert_protocol_rejected(
+            "postgresql://u:p@127.0.0.1:1/db",
+            "text",
+            "Postgres",
+            "binary, csv, cursor, simple",
+        );
+    }
+
+    #[cfg(feature = "src_mysql")]
+    #[test]
+    fn unsupported_mysql_protocol_is_an_error() {
+        assert_protocol_rejected(
+            "mysql://u:p@127.0.0.1:1/db",
+            "cursor",
+            "MySQL",
+            "binary, text",
+        );
+    }
+
+    #[test]
+    fn unsupported_source_is_an_error() {
+        let conn = SourceConn::try_from("nosuchdb://127.0.0.1:1/db").unwrap();
+        let queries = [CXQuery::naked("SELECT 1")];
+        let err = get_arrow(&conn, None, &queries, None).err().unwrap();
+        assert_eq!(err.to_string(), "Source Unknown not supported.");
+        let err = new_record_batch_iter(&conn, None, &queries, 1024, None)
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "Source Unknown not supported.");
     }
 }
