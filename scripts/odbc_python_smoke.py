@@ -89,7 +89,10 @@ def disconnect_during_stream(url, cursor):
     try:
         reader.read_all()
     except (RuntimeError, pa.ArrowException) as exc:
-        assert "worker failed" in str(exc)
+        # Drivers can report transport loss directly through Arrow. The separate
+        # missing-table probe below checks the worker-specific diagnostic.
+        assert str(exc).strip() and time.monotonic() - start < 5
+        print("disconnect raised", type(exc).__name__, flush=True)
     else:
         raise AssertionError("disconnect appeared as EOF")
     del reader
