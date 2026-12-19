@@ -25,11 +25,17 @@ def run(target, features, minimum, live, selected=()):
     if selected:
         command.extend(["--exact", *selected])
     env = os.environ.copy()
+    if live:
+        env["RUST_LOG"] = "connectorx::sources::odbc_core=debug"
     if target != "test_odbc_route_compare" or not live:
         env.pop("CONNECTORX_VENDOR_PYTHON", None)
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    if live:
+        prepared = output.count("ODBC metadata: prepared description")
+        fallback = output.count("ODBC metadata: execute fallback")
+        print(f"Metadata probes prepared={prepared} executed={fallback}")
     matches = SUMMARY.findall(output)
     counts = tuple(map(int, matches[0])) if len(matches) == 1 else (0,) * 5
     passed, failed, ignored, measured, filtered = counts
@@ -70,7 +76,7 @@ def run(target, features, minimum, live, selected=()):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    floors = {"odbc": 26, "db2": 22, "sybase": 29}
+    floors = {"odbc": 27, "db2": 22, "sybase": 29}
     if (backend, mode) == ("combined", "offline"):
         features = "src_odbc src_db2 src_sybase dst_arrow fptr"
         for name, floor in floors.items():
