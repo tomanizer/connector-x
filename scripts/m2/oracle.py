@@ -110,13 +110,17 @@ def qualify(db, routes):
         raise ValueError("qualification incomplete")
 
 
-def baseline(db, raw, connection):
+def baseline(db, raw):
     """Compare independent clients. Retain rejected cases and never time them."""
     from contextlib import closing
     import arrow_odbc
+    import pyodbc
     import polars as pl
     import pyarrow as pa
 
+    # The largest vendor fixture cell here is 64 characters. Avoid buffers
+    # sized for arbitrary TEXT columns. Actual bytes still have to match.
+    options = dict(max_text_size=1024, max_binary_size=1024, query_timeout_sec=10)
     for client in ("pyodbc", "arrow_odbc", "polars_odbc"):
         outcomes = []
         for _, sql, expected, names, decimal in cases(db):
@@ -125,7 +129,10 @@ def baseline(db, raw, connection):
             try:
                 for part in [sql] if isinstance(sql, str) else sql:
                     if client == "pyodbc":
-                        with closing(connection.cursor()) as cursor:
+                        # FreeTDS cannot share the active session-count cursor.
+                        with closing(pyodbc.connect(raw, autocommit=True, timeout=10)) as conn:
+                            conn.timeout = 10
+                            cursor = conn.cursor()
                             cursor.execute(part)
                             if [c[0].lower() for c in cursor.description] != names:
                                 raise ValueError("labels")
@@ -135,17 +142,18 @@ def baseline(db, raw, connection):
                     elif client == "arrow_odbc":
                         batches = arrow_odbc.read_arrow_batches_from_odbc(
                             query=part, connection_string=raw, batch_size=4096,
-                            query_timeout_sec=10)
+                            **options)
                         table = pa.Table.from_batches(batches, schema=batches.schema)
                         del batches
                         actual.extend(check(table, "arrow", names, decimal))
                     else:
-                        frame = pl.read_database(part, raw, batch_size=4096)
+                        frame = pl.read_database(part, raw, batch_size=4096, execute_options=options)
                         actual.extend(check(frame, "polars", names, decimal))
                 reason = "V"
                 compare(expected, actual, isinstance(sql, str))
                 outcomes.append("P")
-            except Exception as exc:
+            except (pyodbc.Error, arrow_odbc.Error, pa.ArrowException,
+                    pl.exceptions.PolarsError, ValueError, RuntimeError) as exc:
                 if type(exc) is ValueError and str(exc) in ("labels", "schema", "timestamp"):
                     reason = "S"
                 outcomes.append(reason)
