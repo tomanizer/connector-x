@@ -783,7 +783,17 @@ fn test_odbc_live_stream_error_and_timeout_recovery() {
     assert!(reader.next_batch().is_none());
     let start = std::time::Instant::now();
     let slow = [CXQuery::naked("select 1 as id from pg_sleep(8)")];
-    assert!(new_record_batch_iter(&conn, None, &slow, 1, None).is_err());
+    // The prepared path discovers the schema before the worker executes pg_sleep.
+    let mut slow_reader = new_record_batch_iter(&conn, None, &slow, 1, None).unwrap();
+    slow_reader.prepare();
+    let error = slow_reader
+        .next_batch()
+        .expect("timeout looked like EOF")
+        .unwrap_err();
+    let message = error.to_string().to_lowercase();
+    assert!(message.contains("timeout") || message.contains("timed out"));
+    assert!(slow_reader.next_batch().is_none());
+    drop(slow_reader);
     assert!((0.7..5.0).contains(&start.elapsed().as_secs_f64()));
     let mut reader = new_record_batch_iter(&conn, None, &[good], 1, None).unwrap();
     assert_eq!(reader.next_batch().unwrap().unwrap().num_rows(), 1);
@@ -898,4 +908,32 @@ fn test_odbc_unread_stream_does_not_block_another() {
     drop(unread);
     other.join().unwrap();
     assert_eq!(observed.unwrap(), 2);
+}
+
+#[test]
+fn prepared_partition_metadata_does_not_execute_the_first_query() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("requires a disposable PostgreSQL sequence");
+        return;
+    }
+    let conn = test_db::postgres_odbc_url();
+    let source = parse_source(&conn, None).unwrap();
+    let queries = vec![CXQuery::naked("select nextval('cx_partition_calls') as id"); 2];
+    let mut rows = get_arrow(&source, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    let mut reader = new_record_batch_iter(&source, None, &queries, 1, None).unwrap();
+    reader.prepare();
+    while let Some(batch) = reader.next_batch() {
+        rows.push(batch.unwrap());
+    }
+    let mut ids = Vec::new();
+    for batch in &rows {
+        for i in 0..batch.num_rows() {
+            ids.push(array_value_to_string(batch.column(0).as_ref(), i).unwrap());
+        }
+    }
+    ids.sort();
+    assert_eq!(ids, ["1", "2", "3", "4"]);
 }

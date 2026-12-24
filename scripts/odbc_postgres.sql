@@ -111,3 +111,5 @@ select
     decode(repeat('78', 64), 'hex'),
     timestamp '2024-01-01 00:00:00' + (g || ' seconds')::interval
 from generate_series(1, 100000) as g;
+
+create sequence cx_partition_calls;
