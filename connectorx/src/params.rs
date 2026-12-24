@@ -60,7 +60,7 @@ pub fn bind_params(query: &str, params: &[SqlParam], ty: &SourceType) -> String 
         SourceType::BigQuery => &BigQueryDialect {},
         SourceType::Trino => &GenericDialect {},
         SourceType::ClickHouse => &ClickHouseDialect {},
-        SourceType::DuckDB | SourceType::TDengine | SourceType::Unknown => {
+        SourceType::DuckDB | SourceType::TDengine | SourceType::Odbc | SourceType::Unknown => {
             throw!(anyhow!("query parameters are not supported for {ty:?}"))
         }
     };

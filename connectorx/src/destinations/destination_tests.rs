@@ -43,6 +43,7 @@ macro_rules! for_each_variant {
         $m!(Float32, f32, 0.5f32);
         $m!(Float64, f64, 0.25f64);
         $m!(Decimal, Decimal, Decimal::new(12345, 2));
+        $m!(Decimal128, i128, 123456789012345678901234567890_i128, 31, 6);
         $m!(Boolean, bool, true);
         $m!(LargeUtf8, String, "s".to_string());
         $m!(LargeBinary, Vec<u8>, vec![1u8, 2]);
@@ -109,8 +110,8 @@ macro_rules! for_each_variant {
 fn every_variant_is_listed() {
     fn covered(t: ArrowTypeSystem) -> bool {
         macro_rules! arm {
-            ($V:ident, $T:ty, $v:expr) => {
-                if let ArrowTypeSystem::$V(_) = t {
+            ($V:ident, $T:ty, $v:expr $(, $meta:expr)*) => {
+                if let ArrowTypeSystem::$V(..) = t {
                     return true;
                 }
             };
@@ -131,6 +132,7 @@ fn every_variant_is_listed() {
         | ArrowTypeSystem::Float32(_)
         | ArrowTypeSystem::Float64(_)
         | ArrowTypeSystem::Decimal(_)
+        | ArrowTypeSystem::Decimal128(..)
         | ArrowTypeSystem::Boolean(_)
         | ArrowTypeSystem::LargeUtf8(_)
         | ArrowTypeSystem::LargeBinary(_)
@@ -163,11 +165,11 @@ fn full_schema() -> (Vec<String>, Vec<ArrowTypeSystem>) {
     let mut names = vec![];
     let mut schema = vec![];
     macro_rules! col {
-        ($V:ident, $T:ty, $v:expr) => {
+        ($V:ident, $T:ty, $v:expr $(, $meta:expr)*) => {
             names.push(format!("{}", stringify!($V)));
-            schema.push(ArrowTypeSystem::$V(false));
+            schema.push(ArrowTypeSystem::$V(false $(, $meta)*));
             names.push(format!("{}_null", stringify!($V)));
-            schema.push(ArrowTypeSystem::$V(true));
+            schema.push(ArrowTypeSystem::$V(true $(, $meta)*));
         };
     }
     for_each_variant!(col);
@@ -179,6 +181,9 @@ fn full_schema() -> (Vec<String>, Vec<ArrowTypeSystem>) {
 macro_rules! consume_row {
     ($w:expr, $row:expr) => {{
         macro_rules! val {
+            ($V:ident, $T:ty, $v:expr, $precision:expr, $scale:expr) => {
+                val!($V, $T, $v);
+            };
             ($V:ident, $T:ty, $v:expr) => {
                 Consume::<$T>::consume($w, $v).unwrap();
                 let opt: Option<$T> = if $row % 2 == 0 { Some($v) } else { None };
@@ -239,6 +244,13 @@ fn writes_every_type_and_schema_matches() {
         .unwrap()
         .as_primitive::<Int64Type>();
     assert_eq!(i64s, &Int64Array::from(vec![-64, -64]));
+    let exact = rb
+        .column_by_name("Decimal128_null")
+        .unwrap()
+        .as_primitive::<arrow::datatypes::Decimal128Type>();
+    assert_eq!((exact.precision(), exact.scale()), (31, 6));
+    assert_eq!(exact.value(0), 123456789012345678901234567890_i128);
+    assert!(exact.is_null(1));
     let strs = rb.column_by_name("LargeUtf8_null").unwrap();
     assert_eq!(strs.as_string::<i32>().value(0), "s");
     assert!(strs.is_null(1));

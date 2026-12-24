@@ -32,6 +32,8 @@ pub enum SourceType {
     ClickHouse,
     /// `taos://`, `taosws://` or `taoswss://` (TDengine through taosAdapter).
     TDengine,
+    /// `odbc://` or a raw driver-manager connection string.
+    Odbc,
     /// Any other scheme.
     Unknown,
 }
@@ -51,6 +53,12 @@ impl FromStr for SourceConn {
     type Err = ConnectorXError;
 
     fn from_str(conn: &str) -> Result<SourceConn> {
+        #[cfg(feature = "src_odbc")]
+        if crate::sources::odbc_common::is_raw_odbc_conn_string(conn) {
+            let mut url = Url::parse("odbc:///").expect("valid ODBC URL");
+            url.query_pairs_mut().append_pair("odbc_connect", conn);
+            return Ok(SourceConn::new(SourceType::Odbc, url, "binary".to_string()));
+        }
         let conn = protect_sqlite_dot_segments(conn);
         let conn = lift_postgres_empty_host(&conn);
         let old_url = Url::parse(&conn).map_err(|e| anyhow!("parse error: {}", e))?;
@@ -87,6 +95,7 @@ impl FromStr for SourceConn {
                 ))
             }
             "sqlite" => Ok(SourceConn::new(SourceType::SQLite, url, proto)),
+            "odbc" => Ok(SourceConn::new(SourceType::Odbc, url, proto)),
             "mysql" => Ok(SourceConn::new(SourceType::MySQL, url, proto)),
             "mssql" => Ok(SourceConn::new(SourceType::MsSQL, url, proto)),
             "oracle" => Ok(SourceConn::new(SourceType::Oracle, url, proto)),

@@ -447,6 +447,23 @@ fn col_range(
         }
         #[cfg(feature = "src_sqlite")]
         SourceType::SQLite => sqlite_get_partition_range(&source_conn.conn, query, col),
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            use crate::sources::odbc::{
+                fetch_i64_pair, odbc_conn_string, odbc_execution_options, OdbcOptions,
+            };
+            let raw = source_conn.conn.as_str();
+            let exec = odbc_execution_options(raw, OdbcOptions::from_env())?;
+            let conn = odbc_conn_string(raw)?;
+            let range = crate::sql_odbc::get_partition_range_query(query, col)?;
+            Ok(fetch_i64_pair(
+                &conn,
+                &range,
+                col,
+                exec,
+                pre_execution_queries,
+            )?)
+        }
         #[cfg(feature = "src_mysql")]
         SourceType::MySQL => {
             mysql_get_partition_range(&source_conn.conn, query, col, pre_execution_queries)
@@ -547,6 +564,8 @@ pub fn get_part_query_bounds(
     upper: Option<i64>,
 ) -> CXQuery<String> {
     let query = match source_conn.ty {
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => crate::sql_odbc::single_col_partition_query(query, col, lower, upper)?,
         #[cfg(feature = "src_postgres")]
         SourceType::Postgres => {
             single_col_partition_query_bounds(query, col, lower, upper, &PostgreSqlDialect {})?

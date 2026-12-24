@@ -23,7 +23,7 @@ use anyhow::anyhow;
 use arrow::{datatypes::Schema, record_batch::RecordBatch};
 use arrow_assoc::ArrowAssoc;
 use fehler::{throw, throws};
-use funcs::{FFinishBuilder, FNewBuilder, FNewField};
+use funcs::{new_builder, new_field, FFinishBuilder};
 use itertools::Itertools;
 use std::{
     any::Any,
@@ -112,7 +112,7 @@ impl Destination for ArrowDestination {
             .schema
             .iter()
             .zip_eq(&self.names)
-            .map(|(&dt, h)| Ok(Realize::<FNewField>::realize(dt)?(h.as_str())))
+            .map(|(&dt, h)| new_field(dt, h.as_str()))
             .collect::<Result<Vec<_>>>()?;
         self.arrow_schema = Arc::new(Schema::new(fields));
     }
@@ -269,7 +269,7 @@ impl ArrowPartitionWriter {
         let builders = self
             .schema
             .iter()
-            .map(|dt| Ok(Realize::<FNewBuilder>::realize(*dt)?(self.capacity)))
+            .map(|dt| new_builder(*dt, self.capacity))
             .collect::<Result<Vec<_>>>()?;
         self.builders.replace(builders);
     }
@@ -367,3 +367,64 @@ where
 #[allow(clippy::duplicate_mod)]
 #[path = "../destination_tests.rs"]
 mod tests;
+
+#[cfg(feature = "src_odbc")]
+impl ArrowDestination {
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn push_record_batch(&self, batch: RecordBatch) {
+        let mut guard = self
+            .data
+            .lock()
+            .map_err(|e| anyhow!("mutex poisoned {}", e))?;
+        guard.push(batch);
+    }
+
+    // The Python table export gets its schema from the first batch.
+    #[throws(ArrowDestinationError)]
+    pub(crate) fn finish_odbc_batches(&self) {
+        let mut batches = self
+            .data
+            .lock()
+            .map_err(|_| anyhow!("ODBC destination lock poisoned"))?;
+        if batches.is_empty() {
+            batches.push(self.empty_batch());
+        }
+    }
+
+    // Driver metadata carries the exact precision and scale for each decimal.
+    pub(crate) fn allocate_with_schema(
+        &mut self,
+        names: Vec<String>,
+        schema: Vec<ArrowTypeSystem>,
+        arrow_schema: Arc<Schema>,
+    ) {
+        self.names = names;
+        self.schema = schema;
+        self.arrow_schema = arrow_schema;
+    }
+}
+
+#[cfg(all(test, feature = "src_odbc"))]
+mod decimal_tests {
+    use super::*;
+
+    #[test]
+    fn empty_odbc_result_has_one_typed_batch() {
+        let mut destination = ArrowDestination::new();
+        destination
+            .allocate(
+                0,
+                &["amount"],
+                &[ArrowTypeSystem::Decimal128(true, 31, 6)],
+                DataOrder::RowMajor,
+            )
+            .unwrap();
+        let schema = destination.arrow_schema();
+        destination.finish_odbc_batches().unwrap();
+        destination.finish_odbc_batches().unwrap();
+        let batches = destination.arrow().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema(), schema);
+        assert_eq!(batches[0].num_rows(), 0);
+    }
+}

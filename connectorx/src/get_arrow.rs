@@ -62,6 +62,16 @@ pub fn get_arrow_with_options(
     debug!("Protocol: {}", protocol);
 
     match source_conn.ty {
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            return crate::sources::odbc::arrow_read(
+                source_conn,
+                queries,
+                None,
+                pre_execution_queries,
+            )?
+            .collect()?;
+        }
         #[cfg(feature = "src_postgres")]
         SourceType::Postgres => {
             let (config, tls) = rewrite_tls_args(&source_conn.conn)?;
@@ -368,7 +378,7 @@ pub fn new_record_batch_iter_with_options(
     origin_query: Option<String>,
     queries: &[CXQuery<String>],
     batch_size: usize,
-    // Only the Postgres, MySQL, Oracle and MsSQL record batch iterators run pre-execution queries.
+    // Only these record batch iterators run pre-execution queries.
     #[cfg_attr(
         not(any(
             feature = "src_postgres",
@@ -385,6 +395,14 @@ pub fn new_record_batch_iter_with_options(
     debug!("Protocol: {}", source_conn.proto);
 
     match source_conn.ty {
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => crate::sources::odbc::arrow_read(
+            source_conn,
+            queries,
+            Some(batch_size),
+            pre_execution_queries,
+        )?
+        .into_stream(),
         #[cfg(feature = "src_postgres")]
         SourceType::Postgres => postgres_record_batch_iter(
             source_conn,
@@ -779,6 +797,12 @@ mod tests {
         assert!(err
             .to_string()
             .starts_with(&format!("Protocol \"{protocol}\"")));
+    }
+
+    #[cfg(feature = "src_odbc")]
+    #[test]
+    fn unsupported_odbc_protocol_is_an_error() {
+        assert_protocol_rejected("odbc:///?dsn=fixture", "csv", "Odbc", "binary");
     }
 
     #[cfg(feature = "src_postgres")]

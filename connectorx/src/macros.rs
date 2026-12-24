@@ -66,7 +66,7 @@ macro_rules! impl_typesystem {
             fn check(ts: $TS) -> $crate::errors::Result<()> {
                 match ts {
                     $(
-                        $TS::$V(false) => Ok(()),
+                        $TS::$V(false, ..) => Ok(()),
                     )+
                     _ => fehler::throw!($crate::errors::ConnectorXError::TypeCheckFailed(format!("{:?}", ts), std::any::type_name::<$NT>()))
                 }
@@ -77,7 +77,7 @@ macro_rules! impl_typesystem {
             fn check(ts: $TS) -> $crate::errors::Result<()> {
                 match ts {
                     $(
-                        $TS::$V(true) => Ok(()),
+                        $TS::$V(true, ..) => Ok(()),
                     )+
                     _ => fehler::throw!($crate::errors::ConnectorXError::TypeCheckFailed(format!("{:?}", ts), std::any::type_name::<$NT>()))
                 }
@@ -96,10 +96,10 @@ macro_rules! impl_typesystem {
                 match self {
                     $(
                         $(
-                            $TS::$V(false) => Ok(F::realize::<$NT>()),
+                            $TS::$V(false, ..) => Ok(F::realize::<$NT>()),
                         )+
                         $(
-                            $TS::$V(true) => Ok(F::realize::<Option<$NT>>()),
+                            $TS::$V(true, ..) => Ok(F::realize::<Option<$NT>>()),
                         )+
                     )+
                 }
@@ -212,12 +212,14 @@ macro_rules! impl_transport {
         }
     };
 
-    (@cvtts [$TSS:tt, $TSD:tt] $( [$V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident] )*) => {
+    // A mapping may carry extra fields (e.g. decimal precision and scale)
+    // from the source variant into the destination. They affect the schema
+    // but do not change which parser or writer handles the physical value.
+    (@cvtts [$TSS:tt, $TSD:tt] $( [$V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)?] )*) => {
         fn convert_typesystem(ts: Self::TSS) -> $crate::errors::Result<Self::TSD> {
             match ts {
                 $(
-                    $TSS::$V1(true) => Ok($TSD::$V2(true)),
-                    $TSS::$V1(false) => Ok($TSD::$V2(false)),
+                    $TSS::$V1(nullable $($(, $field)+)?) => Ok($TSD::$V2(nullable $($(, $field)+)?)),
                 )*
                 #[allow(unreachable_patterns)]
                 _ => fehler::throw!($crate::errors::ConnectorXError::NoConversionRule(
@@ -227,7 +229,7 @@ macro_rules! impl_transport {
         }
     };
 
-    (@process [$TSS:tt, $TSD:tt] $([ $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident ])*) => {
+    (@process [$TSS:tt, $TSD:tt] $([ $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)? ])*) => {
         fn process<'s, 'd, 'r>(
             ts1: Self::TSS,
             ts2: Self::TSD,
@@ -236,14 +238,14 @@ macro_rules! impl_transport {
         ) -> Result<(), Self::Error> where Self: 'd {
             match (ts1, ts2) {
                 $(
-                    ($TSS::$V1(true), $TSD::$V2(true)) => {
+                    ($TSS::$V1(true, ..), $TSD::$V2(true, ..)) => {
                         let val: Option<$T1> = $crate::sources::PartitionParser::parse(src)?;
                         let val: Option<$T2> = <Self as TypeConversion<Option<$T1>, _>>::convert(val);
                         $crate::destinations::DestinationPartition::write(dst, val)?;
                         Ok(())
                     }
 
-                    ($TSS::$V1(false), $TSD::$V2(false)) => {
+                    ($TSS::$V1(false, ..), $TSD::$V2(false, ..)) => {
                         let val: $T1 = $crate::sources::PartitionParser::parse(src)?;
                         let val: $T2 = <Self as TypeConversion<$T1, _>>::convert(val);
                         $crate::destinations::DestinationPartition::write(dst, val)?;
@@ -259,7 +261,7 @@ macro_rules! impl_transport {
         }
     };
 
-    (@processor [$TSS:tt, $TSD:tt] $([ $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident ])*, $([ $($TOKENS:tt)+ ])*) => {
+    (@processor [$TSS:tt, $TSD:tt] $([ $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)? ])*, $([ $($TOKENS:tt)+ ])*) => {
         fn processor<'s, 'd>(
             ts1: Self::TSS,
             ts2: Self::TSD,
@@ -271,11 +273,11 @@ macro_rules! impl_transport {
         > where Self: 'd {
             match (ts1, ts2) {
                 $(
-                    ($TSS::$V1(true), $TSD::$V2(true)) => {
+                    ($TSS::$V1(true, ..), $TSD::$V2(true, ..)) => {
                         impl_transport!(@process_func_branch true [ $($TOKENS)+ ])
                     }
 
-                    ($TSS::$V1(false), $TSD::$V2(false)) => {
+                    ($TSS::$V1(false, ..), $TSD::$V2(false, ..)) => {
                         impl_transport!(@process_func_branch false [ $($TOKENS)+ ])
                     }
                 )*
@@ -288,16 +290,16 @@ macro_rules! impl_transport {
         }
     };
 
-    (@process_func_branch $OPT:ident [ $V1:tt [&$L1:lifetime $T1:ty] => $V2:tt [&$L2:lifetime $T2:ty] | conversion $HOW:ident ]) => {
+    (@process_func_branch $OPT:ident [ $V1:tt [&$L1:lifetime $T1:ty] => $V2:tt [&$L2:lifetime $T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)? ]) => {
         impl_transport!(@process_func_branch $OPT &$T1, &$T2)
     };
-    (@process_func_branch $OPT:ident [ $V1:tt [$T1:ty] => $V2:tt [&$L2:lifetime $T2:ty] | conversion $HOW:ident ]) => {
+    (@process_func_branch $OPT:ident [ $V1:tt [$T1:ty] => $V2:tt [&$L2:lifetime $T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)? ]) => {
         impl_transport!(@process_func_branch $OPT $T1, &$T2)
     };
-    (@process_func_branch $OPT:ident [ $V1:tt [&$L1:lifetime $T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident ]) => {
+    (@process_func_branch $OPT:ident [ $V1:tt [&$L1:lifetime $T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)? ]) => {
         impl_transport!(@process_func_branch $OPT &$T1, $T2)
     };
-    (@process_func_branch $OPT:ident [ $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident ]) => {
+    (@process_func_branch $OPT:ident [ $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)? ]) => {
         impl_transport!(@process_func_branch $OPT $T1, $T2)
     };
     (@process_func_branch true $T1:ty, $T2:ty) => {
@@ -312,7 +314,7 @@ macro_rules! impl_transport {
     };
 
     // TypeConversion
-    (@cvt $TP:ty, $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident) => {
+    (@cvt $TP:ty, $V1:tt [$T1:ty] => $V2:tt [$T2:ty] | conversion $HOW:ident $(| preserve $($field:ident),+)?) => {
         impl_transport!(@cvt $HOW $TP, $T1, $T2);
     };
     (@cvt auto $TP:ty, $T1:ty, $T2:ty) => {
