@@ -147,14 +147,23 @@ apply only to those settings. No buffered-mode speed claim is supported.
 
 ## Migration, residual risks and rollback
 
+The [large-object retest](qualification.md) found a viable configuration
+for both external clients on Python 3.10 and 3.11. On Db2 a 4 MiB driver
+response-block setting brought all six single-cursor reads under the
+384 MiB process cap on this fixture. On ASE use explicit session text
+size and bounded reads. Both piecewise ConnectorX paths rejected these
+large cells. No driver advantage emerged that justifies permanent
+maintenance of the two dedicated routes for the tested shapes.
+
 1. Preserve the current M1 checkout, hashes and both recovery tags. Test
    an isolated adapter using the pinned upstream PostgreSQL path or Arrow
    ODBC. The upstream wheel requires Python 3.11 or later. Keep 3.10 users
-   on their existing supported path pending a separate compatibility check.
-2. Replay the independent vendor oracle with IBM CLI and FreeTDS only on
-   approved disposable runners. Validate large adjacent LOBs, Unicode,
-   declared scales, offsets, invalid inputs, session SQL, disconnect and
-   partial close with the actual replacement consumer. Require zero skips
+   on their approved client until the application passes its own check.
+2. Start a vendor trial with Arrow ODBC for Arrow output. Use pyodbc
+   as a typed row control. Repeat the independent oracle with the actual
+   replacement consumer on approved disposable runners. Exercise longer
+   values, native timezone types where supported, encoding errors,
+   disconnect during a read and concurrent updates. Require zero skips
    and no unexplained differences. Retest with representative synthetic
    widths and network conditions. No licensed vendor speed comparison or
    native vendor SDK claim is made here.
@@ -165,8 +174,8 @@ apply only to those settings. No buffered-mode speed claim is supported.
 4. Review exceptions again by 15 January 2027. The 24 December check with
    cargo-audit 0.23.0 and RustSec `c08b1bba91dd3eb3d82492550e15f8bb8f4defec`
    reported 14 vulnerability findings, four unsound and 16 unmaintained
-   findings in core and 9, 4 and 13 in
-   Python. Both raw audits returned failure. All 34 core and 26 Python
+   findings in core and 9, 4 and 13 in Python. Both raw audits returned
+   failure. All 34 core and 26 Python
    findings matched existing version-specific exceptions on the unchanged
    locks. No new exceptions were granted. The [M1 restrictions](../m1.md)
    still apply to isolated synthetic development tests only. There is no
