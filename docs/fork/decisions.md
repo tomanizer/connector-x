@@ -24,26 +24,42 @@ ongoing cost. Require [M2 qualification and comparison](evaluation.md)
 before funding simplification or preparing upstream submissions. Preserve
 the option to retain just the tests and benchmarks if alternatives suffice.
 
-## ADR 004 — Retain the tests and recommend archival after migration
+## ADR 004 — Preserve the tests and pursue generic ODBC with upstream
 
-**Proposed on 19 December 2026, pending maintainer approval.** The fork
-maintainer owns migration and the decision. Revisit by 15 January 2027
-or sooner if the inputs or advisory list change. [M2 results](m2/results.md)
-establish no qualifying benefit for maintaining a three-driver fork.
-Do not fund M3 or M4. Preserve code, regression cases and study inputs.
-The PostgreSQL transport and small vendor compatibility results justify a
-migration trial. They do not establish production equivalence.
+**Proposed 19 December, revised 24 December 2026. Awaiting the fork
+maintainer’s decision.** Revisit by 15 January 2027, or sooner on any
+change to the advisory list or the proposed scope.
 
-Use upstream native PostgreSQL or Arrow ODBC for the tested shapes.
-Qualify an Arrow ODBC adapter on IBM CLI and FreeTDS with the same exact
-fixtures. Keep pyodbc for typed controls. Permit up to five engineer days
-for one migration check covering the remaining workload-specific risks.
-Escalate a reproducible unmet need for a separate decision. Consider a
-focused upstream contribution only by separate authority. Allow four
-engineer days per year to retain regressions, or eight for a thin adapter,
-against the original 24-day fork estimate. No spending is authorised here.
+The initial recommendation was to migrate and then archive. The
+[PostgreSQL results](m2/results.md) still give no performance reason to
+maintain three drivers. The [vendor checks](m2/qualification.md) limit
+which migrations are defensible. A third consideration changed on
+22 December. An [upstream collaborator](https://github.com/sfu-db/connector-x/issues/215#issuecomment-7937529904)
+asked for this implementation of generic ODBC with Arrow and pandas
+and offered help adapting it to current main. That is evidence of
+interest. Acceptance, maintenance and delivery remain open.
 
-Keep the fork intact until migration passes, licensing is confirmed for
-the intended use and the maintainer explicitly approves archival. Revert
-the affected PR through review if a change regresses. Preserve the M1
-tree, recovery tags and fetch-only upstream. Keep publication disabled.
+### Decision requested
+
+1. Retain the qualification suite and measurements. Budget four engineer
+   days per year for those assets as a planning estimate. Decline the
+   open-ended three-driver fork estimated at 24 days per year. A small
+   adapter remains an eight-day alternative only if an application needs
+   one and has an owner. These are separate scenarios.
+2. Approve a discussion of generic ODBC alone, with Arrow and pandas
+   output, portable regressions and optional dependencies. Ask upstream
+   to agree the smallest useful slice and who would maintain it. Require
+   a scoped estimate and a separate go-ahead before funding a port.
+   Keep Db2, ASE, packaging and fork CI outside that discussion.
+3. Preserve the M1 fallback and the four M2 review branches. Require
+   workload-specific evidence before moving a consumer. Retire the
+   downstream code only when its users have an approved alternative
+   and the maintainer explicitly authorises archival. If upstream
+   declines, retain the tests and return to the migration plan.
+
+This proposal grants no authority to contact upstream, merge, distribute,
+extend exceptions or archive. Keep [M3](https://github.com/tomanizer/connector-x/issues/131)
+and [M4](https://github.com/tomanizer/connector-x/issues/136) blocked
+until the maintainer records a positive decision and bounds the relevant
+work. Roll back through a reviewed revert of the affected change.
+Preserve recovery tags, fetch-only upstream and disabled publication.

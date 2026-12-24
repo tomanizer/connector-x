@@ -11,6 +11,10 @@ chapters:
     - file: fork/m1
     - file: fork/operations
     - file: fork/evaluation
+    - file: fork/m2/results
+      sections:
+      - file: fork/m2/qualification
+      - file: fork/m2/reproduce
     - file: fork/decisions
   - file: install
   - file: api

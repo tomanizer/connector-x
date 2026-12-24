@@ -1,9 +1,11 @@
-# M2 decision evidence, 19 December 2026
+# M2 decision evidence, updated 24 December 2026
 
-**Recommend migration followed by archival, subject to approval.** The
-maintainer should retain the reproducible qualification suite and keep
-M3 and M4 blocked. [ADR 004](../decisions.md) specifies the decision,
-owner and next review. The maximum measured fork throughput lead over
+**Recommend retaining the tests and discussing generic ODBC with
+upstream.** Keep the full fork available during migration. The
+maintainer owns the [decision in ADR 004](../decisions.md)
+and should review it by 15 January 2027. M3 and M4 remain blocked.
+
+The maximum measured fork throughput lead over
 the fastest eligible external alternative was 1.13% (native pandas).
 The lowest fork RSS was still at least 8% above the leanest eligible
 alternative at matching output, size and partition count. Neither
@@ -23,6 +25,40 @@ was 1.06% to 5.65% below the fastest eligible ODBC alternative. Its
 lowest peak memory was 12.93% to 20.13% above the leanest one. These
 are descriptive comparisons on the same retained data. Small margins
 can be inside the observed variation. They do not rank vendor databases.
+
+## What changed after the study
+
+On 22 December an [upstream collaborator](https://github.com/sfu-db/connector-x/issues/215#issuecomment-7937529904)
+invited a generic ODBC contribution with Arrow and pandas output, separate
+from Db2 and ASE. This is a reason to explore shared maintenance. It
+leaves the performance conclusion unchanged.
+
+At the 24 December check, [upstream main](https://github.com/sfu-db/connector-x/tree/244f14fdb0df676b95ad8cb8366a62438c12d0f2)
+had 244 commits outside the fork main history. The fork had 140 outside
+upstream. Generic ODBC was still absent upstream. The nine source,
+shared, SQL and transport files for generic ODBC alone account for
+7,738 added lines in M1 relative to the common base. This includes
+shared vendor machinery and tests, and excludes changes to dispatch,
+the Python boundary and dependencies. Sending that entire delta would
+burden reviewers with unrelated work.
+
+The upstream [Python entry point](https://github.com/sfu-db/connector-x/blob/244f14fdb0df676b95ad8cb8366a62438c12d0f2/connectorx-python/connectorx/__init__.py)
+now supports source options, Arrow C streams and a Polars capsule path.
+Routing, partitioning and the dispatcher have also moved. Any future
+port should start from a fresh upstream revision. Prove exact declared
+decimal scales, binary values, NULLs and failure propagation on the
+public Arrow and pandas paths. Keep the feature optional and show that
+existing non-ODBC wheels and streams still work. The December study
+compared the pinned ancestor, so it cannot rank the newer upstream code.
+
+### Disposition of the M2 changes
+
+| Review | Value to retain | Recommendation |
+| --- | --- | --- |
+| [#150](https://github.com/tomanizer/connector-x/pull/150) | Independent typed oracle, negative controls and bounded reads | Preserve as qualification evidence, including failed cases. |
+| [#152](https://github.com/tomanizer/connector-x/pull/152) | Avoid executing a first partition merely to discover its schema | Keep the execution-count regression and prepare fallback. Assess the fix on any future generic path. |
+| [#151](https://github.com/tomanizer/connector-x/pull/151) | Db2 parallel sessions and explicit union mode | Keep separate. Change the default only for an approved Db2 workload with connection headroom. |
+| [#153](https://github.com/tomanizer/connector-x/pull/153) | Reproducible measurements and decision | Review with #150. Preserve the raw inputs even on retirement. |
 
 ## Scope and evidence
 
@@ -128,8 +164,8 @@ apply only to those settings. No buffered-mode speed claim is supported.
    subsequently merged changes. Never reset published history.
 4. Review exceptions again by 15 January 2027. The 24 December check with
    cargo-audit 0.23.0 and RustSec `c08b1bba91dd3eb3d82492550e15f8bb8f4defec`
-   found 14 vulnerability findings,
-   four unsound and 16 unmaintained findings in core and 9, 4 and 13 in
+   reported 14 vulnerability findings, four unsound and 16 unmaintained
+   findings in core and 9, 4 and 13 in
    Python. Both raw audits returned failure. All 34 core and 26 Python
    findings matched existing version-specific exceptions on the unchanged
    locks. No new exceptions were granted. The [M1 restrictions](../m1.md)
