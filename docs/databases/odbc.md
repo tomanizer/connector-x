@@ -105,7 +105,7 @@ call returns.
 | REAL, FLOAT, DOUBLE | Float32 or Float64 | float32 or float64 |
 | NUMERIC, DECIMAL | Decimal128 with declared precision and scale | `decimal.Decimal` |
 | BIT | Boolean | bool or object |
-| Character and wide character types | LargeUtf8 | string or object |
+| Character and wide character types | Utf8 | string or object |
 | Binary types | LargeBinary | bytes |
 | DATE, TIME, TIMESTAMP | Date32, Time64 or Timestamp with microsecond time precision | datetime, time or timestamp |
 

@@ -8,18 +8,24 @@ use super::*;
 use crate::{
     arrow_batch_iter::RecordBatchIterator,
     constants::SECONDS_IN_DAY,
-    destinations::arrow::{ArrowDestination, ArrowTypeSystem},
+    data_order::DataOrder,
+    destinations::{
+        arrow::{ArrowDestination, ArrowTypeSystem},
+        Destination,
+    },
+    transports::OdbcArrowTransport,
+    typesystem::Transport,
 };
 #[cfg(test)]
 pub(super) use arrays::build_decimal_array_from_owned;
-use arrays::{build_record_batch, odbc_arrow_schema, OdbcArrowPolicy};
+use arrays::{build_record_batch, OdbcArrowPolicy};
 use arrow::{
     array::{
         ArrayRef, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder, Float64Builder,
-        Int64Builder, LargeBinaryBuilder, LargeStringBuilder, Time64MicrosecondBuilder,
+        Int64Builder, LargeBinaryBuilder, StringBuilder, Time64MicrosecondBuilder,
         TimestampMicrosecondBuilder,
     },
-    datatypes::{DataType as ArrowDataType, Field, Schema},
+    datatypes::{DataType as ArrowDataType, Schema},
     record_batch::RecordBatch,
 };
 use lob::piecewise_fetch_cursor;
@@ -55,8 +61,17 @@ pub(crate) struct ArrowRead {
     read: OdbcRead,
     first: OpenPartition,
     remaining: Vec<String>,
-    schema: Arc<Schema>,
-    types: Vec<ArrowTypeSystem>,
+    destination: ArrowDestination,
+}
+
+// Use exactly the same type mapping as the row dispatcher. In particular,
+// the Arrow destination writes its LargeUtf8 variant with 32-bit offsets.
+fn arrow_types(schema: &[OdbcTypeSystem]) -> Result<Vec<ArrowTypeSystem>, ConnectorXError> {
+    schema
+        .iter()
+        .copied()
+        .map(OdbcArrowTransport::convert_typesystem)
+        .collect()
 }
 
 impl OdbcRead {
@@ -94,12 +109,15 @@ impl OdbcRead {
             .split_first()
             .ok_or_else(|| anyhow!("ODBC requires at least one query"))?;
         let first = self.open(query.as_str())?;
-        let (types, schema) = odbc_arrow_schema(&first.metadata.names, &first.metadata.schema);
+        let types = arrow_types(&first.metadata.schema)?;
+        let mut destination = ArrowDestination::new();
+        destination
+            .allocate(0, &first.metadata.names, &types, DataOrder::RowMajor)
+            .map_err(anyhow::Error::from)?;
         Ok(ArrowRead {
             read: self,
             first,
-            types,
-            schema,
+            destination,
             remaining: tail.iter().map(|q| q.as_str().to_owned()).collect(),
         })
     }
@@ -128,14 +146,6 @@ impl OdbcRead {
         // Bind each cursor using its own widths, even when the Arrow types
         // agree across partitions.
         let schema = metadata.schema.as_slice();
-        if schema.len() != arrow_schema.fields().len()
-            || schema
-                .iter()
-                .zip(arrow_schema.fields())
-                .any(|(ty, field)| &ty.arrow_data_type() != field.data_type())
-        {
-            return Err(anyhow!("ODBC partition has incompatible Arrow column types").into());
-        }
         let names = metadata.names.as_slice();
         if uses_piecewise_lobs(lob_strategy, schema, &metadata.data_types, max_str_len) {
             return piecewise_fetch_cursor::<OdbcTypeSystem, OdbcSourceError, _, _>(
@@ -195,23 +205,27 @@ impl ArrowRead {
 
     fn run(
         self,
-        emit: impl Fn(RecordBatch) -> Result<bool, OdbcSourceError> + Sync,
+        emit: impl Fn(&ArrowDestination, RecordBatch) -> Result<bool, OdbcSourceError> + Sync,
         cancelled: &AtomicBool,
-    ) -> Result<(), OdbcSourceError> {
+    ) -> Result<ArrowDestination, OdbcSourceError> {
         let workers = self.workers();
         let Self {
             read,
             first,
             remaining,
-            schema,
-            ..
+            destination,
         } = self;
-        let fetch = |partition| read.fetch(partition, Arc::clone(&schema), &emit, cancelled);
+        let send = |batch| emit(&destination, batch);
+        let fetch = |partition| read.fetch(partition, destination.arrow_schema(), &send, cancelled);
         let next = |query: &String| {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
-            fetch(read.open(query)?)
+            let partition = read.open(query)?;
+            if arrow_types(&partition.metadata.schema)? != destination.schema() {
+                return Err(anyhow!("ODBC partition has incompatible Arrow column types").into());
+            }
+            fetch(partition)
         };
         // With one slot the first cursor must close before the next query
         // can acquire a permit. Never put it behind a waiting partition.
@@ -222,20 +236,15 @@ impl ArrowRead {
             let (head, tail) =
                 rayon::join(|| fetch(first), || remaining.par_iter().try_for_each(next));
             head.and(tail)
-        }
+        }?;
+        Ok(destination)
     }
 
     pub(crate) fn collect(self) -> Result<ArrowDestination, OdbcSourceError> {
-        let mut destination = ArrowDestination::new();
-        destination.allocate_with_schema(
-            self.first.metadata.names.clone(),
-            self.types.clone(),
-            Arc::clone(&self.schema),
-        );
         let workers = self.workers();
         let run = || {
             self.run(
-                |batch| {
+                |destination, batch| {
                     destination
                         .push_record_batch(batch)
                         .map_err(anyhow::Error::from)?;
@@ -244,11 +253,11 @@ impl ArrowRead {
                 &AtomicBool::new(false),
             )
         };
-        if workers > 1 {
-            crate::thread_pool::install(run)?;
+        let destination = if workers > 1 {
+            crate::thread_pool::install(run)?
         } else {
-            run()?;
-        }
+            run()?
+        };
         destination
             .finish_odbc_batches()
             .map_err(anyhow::Error::from)?;
@@ -259,16 +268,17 @@ impl ArrowRead {
         let workers = self.workers();
         let capacity = stream_queue_capacity(workers, self.remaining.len() + 1);
         Box::new(OdbcRecordBatchIterator::new(
-            self.first.metadata.names.clone(),
-            Arc::clone(&self.schema),
+            self.destination.names().to_vec(),
+            self.destination.arrow_schema(),
             capacity,
             Arc::new(AtomicBool::new(false)),
             Box::new(move |sender, cancelled| {
                 let run = || {
                     self.run(
-                        |batch| Ok(send_stream_message(sender, cancelled, Ok(batch))),
+                        |_, batch| Ok(send_stream_message(sender, cancelled, Ok(batch))),
                         cancelled,
                     )
+                    .map(|_| ())
                 };
                 // A full stream queue must never park a worker needed by
                 // another read on ConnectorX's shared pool.

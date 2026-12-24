@@ -2,8 +2,6 @@
 use super::*;
 
 pub(super) trait OdbcArrowPolicy: OdbcTypePolicy {
-    fn arrow_type(self) -> ArrowTypeSystem;
-    fn arrow_data_type(self) -> ArrowDataType;
     fn build_arrow_array<E: OdbcCoreError>(
         self,
         column: AnySlice<'_>,
@@ -333,7 +331,7 @@ fn build_string_array<E: OdbcCoreError>(
         col_index,
         column_name,
     } = location;
-    let mut builder = LargeStringBuilder::with_capacity(nrows, nrows * 8);
+    let mut builder = StringBuilder::with_capacity(nrows, nrows * 8);
     match column {
         AnySlice::Text(view) => {
             for row_index in 0..nrows {
@@ -622,7 +620,7 @@ fn build_string_array_from_owned<E: OdbcCoreError>(
     column_name: Option<&str>,
     replace_invalid_utf8: bool,
 ) -> Result<ArrayRef, E> {
-    let mut builder = LargeStringBuilder::with_capacity(nrows, nrows * 8);
+    let mut builder = StringBuilder::with_capacity(nrows, nrows * 8);
     for row_index in 0..nrows {
         match column.cell(row_index) {
             Some(OdbcValue::Bytes(bytes)) => builder.append_value(decode_utf8_to_string::<E>(
@@ -724,56 +722,6 @@ fn build_timestamp_micro_array_from_owned<E: OdbcCoreError>(
 }
 
 impl OdbcArrowPolicy for OdbcTypeSystem {
-    fn arrow_type(self) -> ArrowTypeSystem {
-        let nullable = OdbcTypePolicy::nullable(self);
-        match self {
-            Self::TinyInt(..) | Self::SmallInt(..) | Self::Int(..) | Self::BigInt(..) => {
-                ArrowTypeSystem::Int64(nullable)
-            }
-            Self::Real(..) => ArrowTypeSystem::Float32(nullable),
-            Self::Double(..) => ArrowTypeSystem::Float64(nullable),
-            Self::Numeric(_, precision, scale) | Self::Decimal(_, precision, scale) => {
-                ArrowTypeSystem::Decimal128(nullable, precision, scale)
-            }
-            Self::Bit(..) => ArrowTypeSystem::Boolean(nullable),
-            Self::Char(..)
-            | Self::Varchar(..)
-            | Self::Text(..)
-            | Self::WChar(..)
-            | Self::WVarchar(..)
-            | Self::WText(..) => ArrowTypeSystem::LargeUtf8(nullable),
-            Self::Binary(..) => ArrowTypeSystem::LargeBinary(nullable),
-            Self::Date(..) => ArrowTypeSystem::Date32(nullable),
-            Self::Time(..) => ArrowTypeSystem::Time64Micro(nullable),
-            Self::Timestamp(..) => ArrowTypeSystem::Date64Micro(nullable),
-        }
-    }
-
-    fn arrow_data_type(self) -> ArrowDataType {
-        use arrow::datatypes::TimeUnit;
-        match self {
-            Self::TinyInt(..) | Self::SmallInt(..) | Self::Int(..) | Self::BigInt(..) => {
-                ArrowDataType::Int64
-            }
-            Self::Real(..) => ArrowDataType::Float32,
-            Self::Double(..) => ArrowDataType::Float64,
-            Self::Numeric(_, precision, scale) | Self::Decimal(_, precision, scale) => {
-                ArrowDataType::Decimal128(precision, scale)
-            }
-            Self::Bit(..) => ArrowDataType::Boolean,
-            Self::Char(..)
-            | Self::Varchar(..)
-            | Self::Text(..)
-            | Self::WChar(..)
-            | Self::WVarchar(..)
-            | Self::WText(..) => ArrowDataType::LargeUtf8,
-            Self::Binary(..) => ArrowDataType::LargeBinary,
-            Self::Date(..) => ArrowDataType::Date32,
-            Self::Time(..) => ArrowDataType::Time64(TimeUnit::Microsecond),
-            Self::Timestamp(..) => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-        }
-    }
-
     fn build_arrow_array<E: OdbcCoreError>(
         self,
         column: ::odbc_api::buffers::AnySlice<'_>,
@@ -871,22 +819,6 @@ impl OdbcArrowPolicy for OdbcTypeSystem {
             Self::Timestamp(..) => build_timestamp_micro_array_from_owned(column, nrows, nullable),
         }
     }
-}
-
-pub(super) fn odbc_arrow_schema<TS>(
-    names: &[String],
-    schema: &[TS],
-) -> (Vec<ArrowTypeSystem>, Arc<Schema>)
-where
-    TS: OdbcTypePolicy + OdbcArrowPolicy,
-{
-    let arrow_types = schema.iter().map(|&ty| ty.arrow_type()).collect();
-    let fields = names
-        .iter()
-        .zip(schema)
-        .map(|(name, &ty)| Field::new(name, ty.arrow_data_type(), ty.nullable()))
-        .collect::<Vec<_>>();
-    (arrow_types, Arc::new(Schema::new(fields)))
 }
 
 pub(super) fn build_record_batch<TS, E>(

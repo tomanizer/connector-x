@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use arrow::{
     array::{
-        Array, Decimal128Array, LargeBinaryArray, LargeStringArray, Time64MicrosecondArray,
+        Array, Decimal128Array, LargeBinaryArray, StringArray, Time64MicrosecondArray,
         TimestampMicrosecondArray,
     },
     util::display::array_value_to_string,
@@ -420,35 +420,35 @@ fn test_odbc_testcontainer_edge_types() {
 
     assert_eq!(
         batch.schema().field(4).data_type(),
-        &arrow::datatypes::DataType::LargeUtf8
+        &arrow::datatypes::DataType::Utf8
     );
     let wide_text = batch
         .column(4)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(wide_text.value(0), "Grüße 東京");
 
     assert_eq!(
         batch.schema().field(5).data_type(),
-        &arrow::datatypes::DataType::LargeUtf8
+        &arrow::datatypes::DataType::Utf8
     );
     let nullable_text = batch
         .column(5)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert!(nullable_text.is_null(0));
     assert_eq!(nullable_text.value(1), "present");
 
     assert_eq!(
         batch.schema().field(6).data_type(),
-        &arrow::datatypes::DataType::LargeUtf8
+        &arrow::datatypes::DataType::Utf8
     );
     let long_text = batch
         .column(6)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(long_text.value(0).len(), 64);
 }
@@ -483,7 +483,7 @@ fn test_odbc_testcontainer_uses_metadata_for_long_text_buffer() {
     let nullable_text = batch
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert!(nullable_text.is_null(0));
 
@@ -502,7 +502,7 @@ fn test_odbc_testcontainer_uses_metadata_for_long_text_buffer() {
     let long_text = batch
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(long_text.value(0).len(), 64);
 }
@@ -536,7 +536,7 @@ fn test_odbc_testcontainer_streaming_uses_metadata_for_long_text_buffer() {
     let long_text = batch
         .column(0)
         .as_any()
-        .downcast_ref::<arrow::array::StringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(long_text.value(0), "x".repeat(64));
 }
@@ -617,7 +617,7 @@ fn test_odbc_testcontainer_piecewise_lob_arrow_table() {
     let long_text = batch
         .column(0)
         .as_any()
-        .downcast_ref::<LargeStringArray>()
+        .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(long_text.value(0), "lob-text-".repeat(32));
     assert!(long_text.is_null(1));
@@ -660,7 +660,7 @@ fn test_odbc_testcontainer_piecewise_lob_arrow_stream() {
             let long_text = batch
                 .column(0)
                 .as_any()
-                .downcast_ref::<LargeStringArray>()
+                .downcast_ref::<StringArray>()
                 .unwrap();
             let payload = batch
                 .column(1)
@@ -784,6 +784,34 @@ fn test_odbc_wide_decimal_table_and_stream() {
 }
 
 #[test]
+fn odbc_row_dispatcher_and_arrow_reads_have_identical_schemas_and_rows() {
+    if !use_postgres_testcontainer() {
+        test_db::skip("comparing ODBC read paths needs the PostgreSQL fixture");
+        return;
+    }
+    let conn = parse_source(&test_db::postgres_odbc_url(), None).unwrap();
+    let queries = [CXQuery::naked(
+        "select id, amount, created_at, event_time, wide_text, nullable_text \
+         from cx_odbc_edge order by id",
+    )];
+    let mut destination = ArrowDestination::new();
+    let source = OdbcSource::new(conn.conn.as_str(), 1).unwrap();
+    Dispatcher::<_, _, OdbcArrowTransport>::new(source, &mut destination, &queries, None)
+        .run()
+        .unwrap();
+    let expected = destination.arrow().unwrap();
+    let table = get_arrow(&conn, None, &queries, None)
+        .unwrap()
+        .arrow()
+        .unwrap();
+    assert_eq!(table[0].schema(), expected[0].schema());
+    assert_eq!(table, expected);
+    let mut stream = new_record_batch_iter(&conn, None, &queries, 2, None).unwrap();
+    assert_eq!(stream.next_batch().unwrap().unwrap(), expected[0]);
+    assert!(stream.next_batch().is_none());
+}
+
+#[test]
 fn test_odbc_live_stream_error_and_timeout_recovery() {
     if !use_postgres_testcontainer() {
         test_db::skip("stream recovery needs the PostgreSQL fixture");
@@ -876,7 +904,7 @@ fn test_odbc_partition_specific_widths() {
                 assert_eq!(b.num_rows(), 1);
                 b.column(0)
                     .as_any()
-                    .downcast_ref::<LargeStringArray>()
+                    .downcast_ref::<StringArray>()
                     .unwrap()
                     .value(0)
             })

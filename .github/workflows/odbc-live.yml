@@ -54,7 +54,7 @@ jobs:
       - name: Install unixODBC
         if: runner.os == 'macOS'
         run: |
-          brew list unixodbc >/dev/null || brew install unixodbc
+          brew list unixodbc >/dev/null 2>&1 || brew install unixodbc
           echo "LIBRARY_PATH=$(brew --prefix unixodbc)/lib" >> "$GITHUB_ENV"
       - name: Check the source without Arrow
         run: cargo check --locked -p connectorx --no-default-features --features "src_odbc fptr"

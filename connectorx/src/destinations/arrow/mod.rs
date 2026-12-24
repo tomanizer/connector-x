@@ -390,18 +390,6 @@ impl ArrowDestination {
             batches.push(self.empty_batch());
         }
     }
-
-    // Driver metadata carries the exact precision and scale for each decimal.
-    pub(crate) fn allocate_with_schema(
-        &mut self,
-        names: Vec<String>,
-        schema: Vec<ArrowTypeSystem>,
-        arrow_schema: Arc<Schema>,
-    ) {
-        self.names = names;
-        self.schema = schema;
-        self.arrow_schema = arrow_schema;
-    }
 }
 
 #[cfg(all(test, feature = "src_odbc"))]

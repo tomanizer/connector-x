@@ -44,6 +44,7 @@ def test_arrow_pandas_polars():
     table = cx.read_sql(conn, EDGE, return_type="arrow")
     assert table.schema.field("amount").type == pa.decimal128(18, 4)
     assert table.schema.field("payload").type == pa.large_binary()
+    assert table.schema.field("wide_text").type == pa.string()
     expected = {
         "id": [1, 2],
         "amount": [Decimal("123.4567"), Decimal("-9.0001")],
