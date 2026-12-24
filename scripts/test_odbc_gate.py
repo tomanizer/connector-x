@@ -57,11 +57,18 @@ class GateTests(unittest.TestCase):
                   ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")]
             if db == "db2":
                 v2 += [x.replace("M2_MIG", "M2_RANGE") for x in v2]
+            else:
+                v2 += ["M2_GUARD sybase dedicated invalid", "M2_GUARD sybase generic ambiguous"]
             seed = Path(__file__).with_name(f"odbc_{db}.sql")
             summary = (f"M2_V1 {db} {sha256(seed.read_bytes()).hexdigest()} "
                        f"total={8*n} failed=0 skipped=0")
             evidence = "\n".join([summary] + v1 + v2)
             odbc_gate.require_evidence(evidence, db)
+            if db == "sybase":
+                odbc_gate.require_evidence(evidence.replace("invalid", "exact"), db)
+                for defect in ("timeout", "invalid", "ambiguous secret"):
+                    with self.assertRaises(SystemExit):
+                        odbc_gate.require_evidence(evidence.replace("ambiguous", defect), db)
             for bad in (evidence.replace(v1[0], ""), evidence + "\n" + v2[0],
                         evidence.replace(summary, ""), evidence + "\n" + summary,
                         evidence.replace("failed=0", "failed=1"), evidence.replace("skipped=0", "skipped=1"),

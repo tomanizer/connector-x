@@ -39,6 +39,14 @@ def require_evidence(output, backend):
         raise SystemExit("Missing or malformed migration evidence") from None
     if any(not row.endswith(" PPPPPP") for row in matrix):
         raise SystemExit("Migration qualification failed")
+    if backend == "sybase":
+        controls = [s for s in output.splitlines() if s.startswith("M2_GUARD ")]
+        allowed = [r"M2_GUARD sybase dedicated (?:invalid|exact)",
+                   r"M2_GUARD sybase generic (?:ambiguous|exact)"]
+        if len(controls) != len(allowed) or not all(
+                re.fullmatch(pattern, line)
+                for pattern, line in zip(allowed, controls, strict=True)):
+            raise SystemExit("Missing or invalid piecewise length controls")
 
 
 def run(target, features, minimum, live, selected=()):
@@ -61,10 +69,12 @@ def run(target, features, minimum, live, selected=()):
     print(line)
     for record in re.findall(
             r"^M2 (?:read|value) (?:generic|dedicated|(?:rows|arrow)31[01]) [0-5] "
-            r"(?:timeout|truncated|precision|unsupported|(?:(?:ambiguous|invalid|inconsistent) )?"
+            r"(?:timeout|truncated|precision|unsupported|batch limit|Truncation|exceeds maximum|"
+            r"(?:(?:ambiguous|invalid|inconsistent) )?"
             r"SQLGetData|22001|22003|HYT00|HY000|"
             r"schema|labels|sequence|timestamp|key|value|incomplete|batch|silent error)$|"
             r"^M2_(?:MIG|RANGE) (?:db2|sybase) (?:generic|dedicated|(?:rows|arrow)31[01]) [PRSVLB]{6}$|"
+            r"^M2_GUARD sybase (?:generic|dedicated) (?:ambiguous|invalid|exact)$|"
             r"M2_ALT (?:db2|sybase) (?:pyodbc|arrow_odbc|polars_odbc) [PRSV]{9,11}$|"
             r"M2_(?:V1 (?:db2|sybase) [0-9a-f]{64} total=\d+ failed=\d+ skipped=0|"
             r"FAIL (?:db2|sybase) (?:generic|dedicated) (?:ordered|empty|skew|d-?\d+) "

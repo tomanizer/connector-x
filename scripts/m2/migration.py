@@ -8,7 +8,7 @@ import runpy
 import subprocess
 import sys
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 ORACLE = runpy.run_path(str(Path(__file__).with_name("oracle.py")))
 ROUTES = ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")
@@ -17,6 +17,7 @@ LOB_ROW = bytes(range(256)) * 256 + b"\xff", "aB9-" * 16384 + "!"
 STREAM_ROWS = 6**4 * 3
 BATCH = 16
 ASE_SETUP = "set textsize 131072"
+DB2_OPTIONS = {"LongDataCompat": 1, "BlockLobs": 0, "MaxLOBBlockSize": 4 * 2**20}
 
 
 def seed(cursor, db):
@@ -86,13 +87,13 @@ def check_stream(chunks, partial=False):
         raise ValueError("incomplete")
 
 
-def read(db, route, sql, names):
+def read(db, route, sql, names, *, piecewise=False):
     import pyodbc
 
     raw = os.environ[db.upper() + "_ODBC_CONN"]
     if db == "db2":
         # IBM CLI can describe native BLOB/CLOB as standard ODBC long data.
-        raw = raw.rstrip(";") + ";LongDataCompat=1;BlockLobs=0;"
+        raw = raw.rstrip(";") + ";" + "".join(f"{k}={v};" for k, v in DB2_OPTIONS.items())
     if route.startswith("rows"):
         with closing(pyodbc.connect(raw, autocommit=True, timeout=10)) as conn:
             conn.timeout = 30
@@ -121,8 +122,9 @@ def read(db, route, sql, names):
         url = (os.environ[db.upper() + "_URL"] if route == "dedicated"
                else "odbc:///?odbc_connect=" + quote(raw, safe=""))
         if db == "db2" and route == "dedicated":
-            url += "&LongDataCompat=1&BlockLobs=0"
-        reader = cx.read_sql(url + "&lob_strategy=piecewise&query_timeout_secs=30",
+            url += "&" + urlencode(DB2_OPTIONS)
+        strategy = "piecewise" if db == "db2" or piecewise else "bounded"
+        reader = cx.read_sql(url + f"&lob_strategy={strategy}&query_timeout_secs=30",
                              sql, return_type="arrow_stream", batch_size=BATCH,
                              pre_execution_query=ASE_SETUP if db == "sybase" else None)
     try:
@@ -131,6 +133,23 @@ def read(db, route, sql, names):
     finally:
         if not route.startswith("arrow"):
             reader.close()
+
+
+def piecewise_control(route, read_errors):
+    """Keep the failed ASE mode visible. Never accept truncation or a partial batch."""
+    _, sql, expected, names = next(fixture_cases("sybase"))
+    reason = {"generic": "ambiguous", "dedicated": "invalid"}[route]
+    actual = []
+    try:
+        with closing(read("sybase", route, sql, names, piecewise=True)) as chunks:
+            for chunk in chunks:
+                actual.extend(chunk)
+    except read_errors as exc:
+        if actual or f"{reason} SQLGetData length" not in str(exc):
+            raise
+        return reason
+    ORACLE["compare"](expected, actual, True)
+    return "exact"
 
 
 def checks(db, route, windowed):
@@ -179,6 +198,11 @@ def probe(db, route, windowed):
             or sys.version_info[:2] != ((3, 10) if route.endswith("310") else (3, 11))):
         raise ValueError("environment")
     pyodbc.pooling = False
+    if db == "sybase" and route in ("generic", "dedicated"):
+        # Isolated worker only. Allow room for FreeTDS hex, including its prefix.
+        prefix = "SYBASE" if route == "dedicated" else "ODBC"
+        os.environ[prefix + "_MAX_STR_LEN"] = str(256 * 1024)
+        os.environ[prefix + "_BATCH_SIZE"] = str(BATCH)
     count = ("select count(*) from table(mon_get_connection(null,-1)) as t "
              "where session_auth_id=current user" if db == "db2" else
              "select count(*) from master..sysprocesses where suid=suser_id()")
@@ -189,6 +213,16 @@ def probe(db, route, windowed):
         baseline = cursor.execute(count).fetchone()[0]
         if baseline < 1:
             raise ValueError("observer")
+
+        def recovered(start=None):
+            deadline = (start or time.monotonic()) + 10
+            gc.collect()
+            while cursor.execute(count).fetchone()[0] != baseline:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+            return time.monotonic() < deadline
+
         results = []
         for index, check in enumerate(checks(db, route, windowed)):
             result = "P"
@@ -202,26 +236,25 @@ def probe(db, route, windowed):
                 result = "S" if str(exc) in ("schema", "timestamp", "labels") else "V"
             except (pyodbc.Error, arrow_odbc.Error, pa.ArrowException, RuntimeError) as exc:
                 result = "R"
-                for category in ("timeout", "truncated", "precision", "unsupported",
+                for category in ("timeout", "truncated", "precision", "unsupported", "batch limit",
+                                 "Truncation", "exceeds maximum",
                                  "ambiguous SQLGetData", "invalid SQLGetData",
                                  "inconsistent SQLGetData", "SQLGetData",
                                  "22001", "22003", "HYT00", "HY000"):
                     if category in str(exc):
                         print(f"M2 read {route} {index} {category}", file=sys.stderr)
                         break
-            deadline = (close_start or time.monotonic()) + 10
-            gc.collect()
-            while cursor.execute(count).fetchone()[0] != baseline:
-                if time.monotonic() >= deadline:
-                    result = "L"
-                    break
-                time.sleep(0.05)
-            if time.monotonic() >= deadline:
+            if not recovered(close_start):
                 result = "L"
             if (index == 5 and result == "P"
                     and resource.getrusage(resource.RUSAGE_SELF).ru_maxrss > 384 * 1024):
                 result = "B"
             results.append(result)
+        if db == "sybase" and route in ("generic", "dedicated"):
+            guard = piecewise_control(route, (RuntimeError, pa.ArrowException))
+            if not recovered():
+                raise ValueError("piecewise cleanup")
+            print(f"\nM2_GUARD sybase {route} {guard}", file=sys.stderr, flush=True)
     print("".join(results))
 
 

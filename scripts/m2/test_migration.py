@@ -2,11 +2,36 @@
 from contextlib import closing
 import sqlite3
 import unittest
+from unittest.mock import patch
+
+import migration
 
 from migration import LOB_ROW, STREAM_ROWS, check_stream, fixture_cases, observed, stream_sql
 
 
 class MigrationTests(unittest.TestCase):
+    def test_piecewise_control_requires_exact_bytes_or_a_known_length_error(self):
+        exact = next(fixture_cases("sybase"))[2]
+        for route, reason in (("generic", "ambiguous"), ("dedicated", "invalid")):
+            with patch("migration.read", return_value=(x for x in [exact])):
+                self.assertEqual(migration.piecewise_control(route, RuntimeError), "exact")
+            with patch("migration.read", side_effect=RuntimeError(reason + " SQLGetData length")):
+                self.assertEqual(migration.piecewise_control(route, RuntimeError), reason)
+            with patch("migration.read", side_effect=RuntimeError("timeout")):
+                with self.assertRaises(RuntimeError):
+                    migration.piecewise_control(route, RuntimeError)
+            with patch("migration.read", return_value=(x for x in [exact[:-1]])):
+                with self.assertRaises(ValueError):
+                    migration.piecewise_control(route, RuntimeError)
+
+            def partial():
+                yield exact[:1]
+                raise RuntimeError(reason + " SQLGetData length")
+
+            with patch("migration.read", return_value=partial()):
+                with self.assertRaises(RuntimeError):
+                    migration.piecewise_control(route, RuntimeError)
+
     def test_stream_statements_cover_every_key_once(self):
         # Run the real generated predicates against independent, tiny cells.
         with closing(sqlite3.connect(":memory:")) as db:
