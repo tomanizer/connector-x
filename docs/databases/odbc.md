@@ -353,3 +353,15 @@ just test-odbc-live all
 ```
 
 The `postgres` target uses the no-secret PostgreSQL ODBC testcontainer path. The other targets use the same environment variables as the manual workflow and print `CONNECTORX_SKIP:` when their credentials are not set.
+
+
+## Metadata execution
+
+Partitioned Arrow reads and streams first prepare the first statement and
+describe every result column after running session setup. A driver unable
+to prepare, count or describe all columns uses execution on the same
+connection as a fallback. This can execute the first query twice. Only use
+read-only statements. Debug logs identify the path without SQL or diagnostic
+text. A timeout or schema validation error is terminal. Single table reads
+keep their original cursor. Drain streams and handle worker errors, including
+timeouts that now surface on the first batch.

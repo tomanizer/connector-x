@@ -1,8 +1,12 @@
 """Run one isolated Rust suite. Keep unsanitized driver output off CI logs."""
+from hashlib import sha256
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+
+from m2.migration import observed
 
 SUMMARY = re.compile(
     r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
@@ -19,17 +23,49 @@ def vendor_metrics(output, backend):
     return matches[0]
 
 
+def require_evidence(output, backend):
+    width = {"db2": 9, "sybase": 11}[backend]
+    digest = sha256(Path(__file__).with_name(f"odbc_{backend}.sql").read_bytes()).hexdigest()
+    summary = f"M2_V1 {backend} {digest} total={width * 8} failed=0 skipped=0"
+    if [line for line in output.splitlines() if line.startswith(("M2_V1 ", "M2_FAIL "))] != [summary]:
+        raise SystemExit("Missing or failed ConnectorX qualification")
+    expected = [f"M2_ALT {backend} {client} " + "P"*width
+                for client in ("pyodbc", "arrow_odbc", "polars_odbc")]
+    if [line for line in output.splitlines() if line.startswith("M2_ALT ")] != expected:
+        raise SystemExit("Missing or failed independent reader qualification")
+    try:
+        matrix = observed(backend, output)
+    except ValueError:
+        raise SystemExit("Missing or malformed migration evidence") from None
+    if any(not row.endswith(" PPPPPP") for row in matrix):
+        raise SystemExit("Migration qualification failed")
+    if backend == "sybase":
+        controls = [s for s in output.splitlines() if s.startswith("M2_GUARD ")]
+        allowed = [r"M2_GUARD sybase dedicated (?:invalid|exact)",
+                   r"M2_GUARD sybase generic (?:ambiguous|exact)"]
+        if len(controls) != len(allowed) or not all(
+                re.fullmatch(pattern, line)
+                for pattern, line in zip(allowed, controls, strict=True)):
+            raise SystemExit("Missing or invalid piecewise length controls")
+
+
 def run(target, features, minimum, live, selected=()):
     command = ["cargo", "test", "--locked", "-p", "connectorx", "--no-default-features",
                "--features", features, "--test", target, "--", "--nocapture", "--test-threads=1"]
     if selected:
         command.extend(["--exact", *selected])
     env = os.environ.copy()
+    if live:
+        env["RUST_LOG"] = "connectorx::sources::odbc_core=debug"
     if target != "test_odbc_route_compare" or not live:
         env.pop("CONNECTORX_VENDOR_PYTHON", None)
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    if live:
+        prepared = output.count("ODBC metadata: prepared description")
+        fallback = output.count("ODBC metadata: execute fallback")
+        print(f"Metadata probes prepared={prepared} executed={fallback}")
     matches = SUMMARY.findall(output)
     counts = tuple(map(int, matches[0])) if len(matches) == 1 else (0,) * 5
     passed, failed, ignored, measured, filtered = counts
@@ -37,6 +73,20 @@ def run(target, features, minimum, live, selected=()):
     line = (f"- {target} ({features}) expected >= {minimum}, passed {max(0, passed - skipped)}, "
             f"failed {failed}, ignored {ignored}, skipped {skipped}, filtered {filtered}")
     print(line)
+    for record in re.findall(
+            r"^M2 (?:read|value) (?:generic|dedicated|(?:rows|arrow)31[01]) [0-5] "
+            r"(?:timeout|truncated|precision|unsupported|batch limit|Truncation|exceeds maximum|"
+            r"(?:(?:ambiguous|invalid|inconsistent) )?"
+            r"SQLGetData|22001|22003|HYT00|HY000|"
+            r"schema|labels|sequence|timestamp|key|value|incomplete|batch|silent error)$|"
+            r"^M2_(?:MIG|RANGE) (?:db2|sybase) (?:generic|dedicated|(?:rows|arrow)31[01]) [PRSVLB]{6}$|"
+            r"^M2_GUARD sybase (?:generic|dedicated) (?:ambiguous|invalid|exact)$|"
+            r"M2_ALT (?:db2|sybase) (?:pyodbc|arrow_odbc|polars_odbc) [PRSV]{9,11}$|"
+            r"M2_(?:V1 (?:db2|sybase) [0-9a-f]{64} total=\d+ failed=\d+ skipped=0|"
+            r"FAIL (?:db2|sybase) (?:generic|dedicated) (?:ordered|empty|skew|d-?\d+) "
+            r"(?:arrow|arrow_stream|polars|pandas) (?:schema|labels|timestamp|sequence|multiplicity|read))$",
+            output, re.M):
+        print(record)
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
             print(line, file=out)
@@ -51,6 +101,10 @@ def run(target, features, minimum, live, selected=()):
             print("Unsupported timestamp/time digits", precision)
         for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
             print(code)
+        for line in re.findall(
+                r"^M2 site (?:fixture|worker|dedicated|generic|(?:rows|arrow)31[01]) [0-9]+$",
+                output, re.M):
+            print(line)
         for line in re.findall(r"Vendor probe failed at line (\d+)", output):
             print("Vendor probe line", line)
         for line in re.findall(r"ASE fixture batch ending at line (\d+) failed", output):
@@ -61,7 +115,9 @@ def run(target, features, minimum, live, selected=()):
                 print("Diagnostic category", tag)
         raise SystemExit("ODBC coverage incomplete")
     if target == "test_odbc_route_compare" and live and os.environ.get("CONNECTORX_VENDOR_PYTHON"):
-        metrics = vendor_metrics(output, "db2" if "src_db2" in features else "sybase")
+        backend = "db2" if "src_db2" in features else "sybase"
+        require_evidence(output, backend)
+        metrics = vendor_metrics(output, backend)
         print(metrics)
         if "GITHUB_STEP_SUMMARY" in os.environ:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
@@ -70,7 +126,7 @@ def run(target, features, minimum, live, selected=()):
 
 if __name__ == "__main__":
     backend, mode = sys.argv[1:]
-    floors = {"odbc": 26, "db2": 22, "sybase": 29}
+    floors = {"odbc": 27, "db2": 22, "sybase": 29}
     if (backend, mode) == ("combined", "offline"):
         features = "src_odbc src_db2 src_sybase dst_arrow fptr"
         for name, floor in floors.items():
