@@ -16,6 +16,7 @@ ROUTES = ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")
 LOB_ROW = bytes(range(256)) * 256 + b"\xff", "aB9-" * 16384 + "!"
 STREAM_ROWS = 6**4 * 3
 BATCH = 16
+ASE_SETUP = "set textsize 131072"
 
 
 def seed(cursor, db):
@@ -29,6 +30,9 @@ def seed(cursor, db):
     cursor.execute(f"select {length}(payload), {length}(long_text) from cx_m2_lobs where id=1")
     if [tuple(row) for row in cursor.fetchall()] != [tuple(map(len, LOB_ROW))]:
         raise ValueError("seed size")
+    cursor.execute("create table cx_m2_digits (digit int not null primary key)")
+    for digit in range(6):
+        cursor.execute(f"insert into cx_m2_digits values ({digit})")
 
 
 def fixture_cases(db):
@@ -39,9 +43,9 @@ def fixture_cases(db):
                "from sysibm.sysdummy1")
         expected = [("Grüße 東京",)]
     else:
-        sql = "select univarchar_v as wide_text from dbo.cx_odbc_unicode_edge order by id"
+        sql = "select univarchar_v from dbo.cx_odbc_unicode_edge order by id"
         expected = [("Grüße Tokyo",), (None,)]
-    yield "unicode", sql, expected, ["wide_text"]
+    yield "unicode", sql, expected, ["wide_text" if db == "db2" else "univarchar_v"]
     # The source stores local civil time and the offset as distinct fields.
     # Do not infer a zone from the observer machine or silently assume UTC.
     sql = ("select created_at, cast(case when id=1 then '+05:45' else '-03:30' end "
@@ -51,21 +55,17 @@ def fixture_cases(db):
     yield "temporal", sql, expected, ["created_at", "utc_offset"]
 
 
-def stream_sql(db, windowed=False):
-    if db == "db2":
-        table, key, limit, bias = "RISK_SCHEMA.RISK_RESULTS", "TRADE_ID", 3, 1
-    else:
-        table, key, limit, bias = "dbo.cx_odbc_partition_edge", "[select]", 2, 0
+def stream_sql(windowed=False):
     # Four base-six digits plus one base-three digit. Validate every key once.
-    expr = " + ".join(f"({alias}.{key}-{bias})*{factor}"
+    expr = " + ".join(f"{alias}.digit*{factor}"
                       for alias, factor in zip("abcde", (1, 6, 36, 216, 1296), strict=True))
-    tables = ", ".join(f"{table} {alias}" for alias in "abcde")
+    tables = ", ".join(f"cx_m2_digits {alias}" for alias in "abcde")
     sql = (f"select {expr} as id, t.payload, t.long_text from cx_m2_lobs t, {tables} "
-           f"where t.id=1 and e.{key}<={limit}")
+           "where t.id=1 and e.digit<3")
     if not windowed:
         return [sql]
     # One octet-identical, immutable fixture. Limit each cursor to 216 keys.
-    return [f"{sql} and d.{key}={d+bias} and e.{key}={e+bias}"
+    return [f"{sql} and d.digit={d} and e.digit={e}"
             for e in range(3) for d in range(6)]
 
 
@@ -92,11 +92,13 @@ def read(db, route, sql, names):
     raw = os.environ[db.upper() + "_ODBC_CONN"]
     if db == "db2":
         # IBM CLI can describe native BLOB/CLOB as standard ODBC long data.
-        raw = raw.rstrip(";") + ";LongDataCompat=1;"
+        raw = raw.rstrip(";") + ";LongDataCompat=1;BlockLobs=0;"
     if route.startswith("rows"):
         with closing(pyodbc.connect(raw, autocommit=True, timeout=10)) as conn:
             conn.timeout = 30
             with closing(conn.cursor()) as cursor:
+                if db == "sybase":
+                    cursor.execute(ASE_SETUP)
                 cursor.execute(sql)
                 if [c[0].lower() for c in cursor.description] != names:
                     raise ValueError("labels")
@@ -105,10 +107,13 @@ def read(db, route, sql, names):
         return
 
     if route.startswith("arrow"):
-        from arrow_odbc import read_arrow_batches_from_odbc
+        from arrow_odbc import connect
 
-        reader = read_arrow_batches_from_odbc(
-            sql, raw, batch_size=BATCH, query_timeout_sec=30, login_timeout_sec=10,
+        conn = connect(raw, login_timeout_sec=10)
+        if db == "sybase":
+            conn.execute(ASE_SETUP, query_timeout_sec=30)
+        reader = conn.read_arrow_batches(
+            sql, batch_size=BATCH, query_timeout_sec=30,
             max_text_size=131072, max_binary_size=131072, max_bytes_per_batch=8 * 2**20)
     else:
         import connectorx as cx
@@ -116,9 +121,10 @@ def read(db, route, sql, names):
         url = (os.environ[db.upper() + "_URL"] if route == "dedicated"
                else "odbc:///?odbc_connect=" + quote(raw, safe=""))
         if db == "db2" and route == "dedicated":
-            url += "&LongDataCompat=1"
+            url += "&LongDataCompat=1&BlockLobs=0"
         reader = cx.read_sql(url + "&lob_strategy=piecewise&query_timeout_secs=30",
-                             sql, return_type="arrow_stream", batch_size=BATCH)
+                             sql, return_type="arrow_stream", batch_size=BATCH,
+                             pre_execution_query=ASE_SETUP if db == "sybase" else None)
     try:
         for batch in reader:
             yield ORACLE["check"](batch, "arrow", names, None)
@@ -140,7 +146,7 @@ def checks(db, route, windowed):
         yield lambda q=sql, r=rows, n=names: small(q, r, n)
 
     def drain():
-        for statement in stream_sql(db, windowed):
+        for statement in stream_sql(windowed):
             yield from read(db, route, statement, ["id", "payload", "long_text"])
 
     def stream(partial):
@@ -196,7 +202,9 @@ def probe(db, route, windowed):
                 result = "S" if str(exc) in ("schema", "timestamp", "labels") else "V"
             except (pyodbc.Error, arrow_odbc.Error, pa.ArrowException, RuntimeError) as exc:
                 result = "R"
-                for category in ("timeout", "truncated", "precision", "unsupported", "SQLGetData",
+                for category in ("timeout", "truncated", "precision", "unsupported",
+                                 "ambiguous SQLGetData", "invalid SQLGetData",
+                                 "inconsistent SQLGetData", "SQLGetData",
                                  "22001", "22003", "HYT00", "HY000"):
                     if category in str(exc):
                         print(f"M2 read {route} {index} {category}", file=sys.stderr)
@@ -240,7 +248,7 @@ def qualify(db):
             flags = result.stdout.strip()
             if not re.fullmatch("[PRSVLB]{6}", flags):
                 raise ValueError("invalid result")
-            print(f"M2_{mode} {db} {route} {flags}", flush=True)
+            print(f"\nM2_{mode} {db} {route} {flags}", flush=True)
 
 
 if __name__ == "__main__":
@@ -255,5 +263,6 @@ if __name__ == "__main__":
         trace = error.__traceback__
         while trace.tb_next and trace.tb_next.tb_frame.f_code.co_filename == __file__:
             trace = trace.tb_next
-        print(f"M2 site {client} {trace.tb_lineno}", file=sys.stderr)
+        site = client if client in ROUTES else "worker"
+        print(f"M2 site {site} {trace.tb_lineno}", file=sys.stderr)
         raise SystemExit(1) from None

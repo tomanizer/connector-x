@@ -1,10 +1,29 @@
 """An incomplete stream or a changed cell must never qualify a replacement."""
+from contextlib import closing
+import sqlite3
 import unittest
 
-from migration import LOB_ROW, STREAM_ROWS, check_stream, fixture_cases, observed
+from migration import LOB_ROW, STREAM_ROWS, check_stream, fixture_cases, observed, stream_sql
 
 
 class MigrationTests(unittest.TestCase):
+    def test_stream_statements_cover_every_key_once(self):
+        # Run the real generated predicates against independent, tiny cells.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                create table cx_m2_lobs (id int, payload blob, long_text text);
+                insert into cx_m2_lobs values (1, X'61', 'z'), (2, null, null);
+                create table cx_m2_digits (digit int);
+                insert into cx_m2_digits values (0), (1), (2), (3), (4), (5);
+            """)
+            for windowed, count in ((False, 1), (True, 18)):
+                queries = stream_sql(windowed=windowed)
+                self.assertEqual(len(queries), count)
+                width = STREAM_ROWS // count
+                for index, sql in enumerate(queries):
+                    self.assertEqual(sorted(db.execute(sql)), [
+                        (key, b"a", "z") for key in range(width * index, width * (index + 1))])
+
     def test_evidence_requires_every_route(self):
         for vendor in ("db2", "sybase"):
             records = [f"M2_MIG {vendor} {route} PPPPPP" for route in

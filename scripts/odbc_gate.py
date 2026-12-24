@@ -1,5 +1,7 @@
 """Run one isolated Rust suite. Keep unsanitized driver output off CI logs."""
+from hashlib import sha256
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -23,6 +25,10 @@ def vendor_metrics(output, backend):
 
 def require_evidence(output, backend):
     width = {"db2": 9, "sybase": 11}[backend]
+    digest = sha256(Path(__file__).with_name(f"odbc_{backend}.sql").read_bytes()).hexdigest()
+    summary = f"M2_V1 {backend} {digest} total={width * 8} failed=0 skipped=0"
+    if [line for line in output.splitlines() if line.startswith(("M2_V1 ", "M2_FAIL "))] != [summary]:
+        raise SystemExit("Missing or failed ConnectorX qualification")
     expected = [f"M2_ALT {backend} {client} " + "P"*width
                 for client in ("pyodbc", "arrow_odbc", "polars_odbc")]
     if [line for line in output.splitlines() if line.startswith("M2_ALT ")] != expected:
@@ -55,7 +61,8 @@ def run(target, features, minimum, live, selected=()):
     print(line)
     for record in re.findall(
             r"^M2 (?:read|value) (?:generic|dedicated|(?:rows|arrow)31[01]) [0-5] "
-            r"(?:timeout|truncated|precision|unsupported|SQLGetData|22001|22003|HYT00|HY000|"
+            r"(?:timeout|truncated|precision|unsupported|(?:(?:ambiguous|invalid|inconsistent) )?"
+            r"SQLGetData|22001|22003|HYT00|HY000|"
             r"schema|labels|sequence|timestamp|key|value|incomplete|batch|silent error)$|"
             r"^M2_(?:MIG|RANGE) (?:db2|sybase) (?:generic|dedicated|(?:rows|arrow)31[01]) [PRSVLB]{6}$|"
             r"M2_ALT (?:db2|sybase) (?:pyodbc|arrow_odbc|polars_odbc) [PRSV]{9,11}$|"
@@ -78,7 +85,9 @@ def run(target, features, minimum, live, selected=()):
             print("Unsupported timestamp/time digits", precision)
         for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
             print(code)
-        for line in re.findall(r"M2 site [a-z0-9_]+ [0-9]+$", output, re.M):
+        for line in re.findall(
+                r"^M2 site (?:fixture|worker|dedicated|generic|(?:rows|arrow)31[01]) [0-9]+$",
+                output, re.M):
             print(line)
         for line in re.findall(r"Vendor probe failed at line (\d+)", output):
             print("Vendor probe line", line)

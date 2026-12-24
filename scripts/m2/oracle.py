@@ -55,12 +55,13 @@ def cases(db):
 
 
 def check(data, kind, names, decimal):
-    import pandas as pd
     import pyarrow as pa
 
     if kind == "arrow_stream":
         data = data.read_all()
     if kind == "pandas":
+        import pandas as pd
+
         # pandas 3 uses NaN for missing strings. No floating columns in this fixture.
         labels = data.columns
         rows = [tuple(None if pd.isna(v) else v for v in row)

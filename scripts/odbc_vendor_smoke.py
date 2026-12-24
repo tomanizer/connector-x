@@ -175,7 +175,7 @@ if __name__ == "__main__":
             print(f"M2 site fixture {trace.tb_next.tb_lineno}", file=sys.stderr)
         if isinstance(error, pyodbc.Error) and error.args:
             print(f"Observer SQLSTATE {error.args[0][:5]}", file=sys.stderr)
-        if isinstance(error, subprocess.CalledProcessError):
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             import re
             for number in re.findall(r"Vendor probe failed at line (\d+)", error.stderr):
                 print(f"Vendor probe failed at line {number}", file=sys.stderr)
