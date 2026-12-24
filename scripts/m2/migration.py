@@ -1,0 +1,232 @@
+"""M2 vendor replacement checks. Use only from the isolated seeded wheel probe."""
+from contextlib import closing
+import gc
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import subprocess
+import sys
+import time
+from urllib.parse import quote, urlsplit
+
+ORACLE = runpy.run_path(str(Path(__file__).with_name("oracle.py")))
+ROUTES = ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")
+# Cross both driver chunk boundaries and the 64 KiB boundary, with distinct tails.
+LOB_ROW = bytes(range(256)) * 256 + b"\xff", "aB9-" * 16384 + "!"
+STREAM_ROWS = 6**4 * 3
+BATCH = 16
+
+
+def seed(cursor, db):
+    # Only the existing Rust testcontainer has this private child and schema.
+    types = ("blob(128K), long_text clob(128K)" if db == "db2"
+             else "image null, long_text text")
+    cursor.execute(f"create table cx_m2_lobs (id int not null, payload {types} null)")
+    cursor.execute("insert into cx_m2_lobs values (1, ?, ?)", *LOB_ROW)
+    cursor.execute("insert into cx_m2_lobs values (2, null, null)")
+    length = "length" if db == "db2" else "datalength"
+    cursor.execute(f"select {length}(payload), {length}(long_text) from cx_m2_lobs where id=1")
+    if [tuple(row) for row in cursor.fetchall()] != [tuple(map(len, LOB_ROW))]:
+        raise ValueError("seed size")
+
+
+def fixture_cases(db):
+    yield ("lob", "select id, payload, long_text from cx_m2_lobs order by id",
+           [(1, *LOB_ROW), (2, None, None)], ["id", "payload", "long_text"])
+    if db == "db2":
+        sql = ("select cast(X'4772C3BCC39F6520E69DB1E4BAAC' as varchar(32)) as wide_text "
+               "from sysibm.sysdummy1")
+        expected = [("Grüße 東京",)]
+    else:
+        sql = "select univarchar_v as wide_text from dbo.cx_odbc_unicode_edge order by id"
+        expected = [("Grüße Tokyo",), (None,)]
+    yield "unicode", sql, expected, ["wide_text"]
+    # The source stores local civil time and the offset as distinct fields.
+    # Do not infer a zone from the observer machine or silently assume UTC.
+    sql = ("select created_at, cast(case when id=1 then '+05:45' else '-03:30' end "
+           "as varchar(6)) as utc_offset from cx_odbc_edge order by id")
+    rows = next(ORACLE["cases"](db))[2]
+    expected = [(rows[0][-1], "+05:45"), (rows[1][-1], "-03:30")]
+    yield "temporal", sql, expected, ["created_at", "utc_offset"]
+
+
+def stream_sql(db):
+    if db == "db2":
+        table, key, limit, bias = "RISK_SCHEMA.RISK_RESULTS", "TRADE_ID", 3, 1
+    else:
+        table, key, limit, bias = "dbo.cx_odbc_partition_edge", "[select]", 2, 0
+    # Four base-six digits plus one base-three digit. Validate every key once.
+    expr = " + ".join(f"({alias}.{key}-{bias})*{factor}"
+                      for alias, factor in zip("abcde", (1, 6, 36, 216, 1296), strict=True))
+    tables = ", ".join(f"{table} {alias}" for alias in "abcde")
+    return (f"select {expr} as id, t.payload, t.long_text from cx_m2_lobs t, {tables} "
+            f"where t.id=1 and e.{key}<={limit}")
+
+
+def check_stream(chunks, partial=False):
+    seen = bytearray(STREAM_ROWS)
+    for chunk in chunks:
+        if not 0 < len(chunk) <= BATCH:
+            raise ValueError("batch")
+        for key, payload, text in chunk:
+            if type(key) is not int or not 0 <= key < STREAM_ROWS or seen[key]:
+                raise ValueError("key")
+            if type(payload) is not bytes or (payload, text) != LOB_ROW:
+                raise ValueError("value")
+            seen[key] = 1
+        if partial:
+            return
+    if partial or not all(seen):
+        raise ValueError("incomplete")
+
+
+def read(db, route, sql, names):
+    import pyodbc
+
+    raw = os.environ[db.upper() + "_ODBC_CONN"]
+    if route.startswith("rows"):
+        with closing(pyodbc.connect(raw, autocommit=True, timeout=10)) as conn:
+            conn.timeout = 30
+            with closing(conn.cursor()) as cursor:
+                cursor.execute(sql)
+                if [c[0].lower() for c in cursor.description] != names:
+                    raise ValueError("labels")
+                while batch := cursor.fetchmany(BATCH):
+                    yield [tuple(row) for row in batch]
+        return
+
+    if route.startswith("arrow"):
+        from arrow_odbc import read_arrow_batches_from_odbc
+
+        reader = read_arrow_batches_from_odbc(
+            sql, raw, batch_size=BATCH, query_timeout_sec=30, login_timeout_sec=10,
+            max_text_size=131072, max_binary_size=131072, max_bytes_per_batch=8 * 2**20)
+    else:
+        import connectorx as cx
+
+        url = (os.environ[db.upper() + "_URL"] if route == "dedicated"
+               else "odbc:///?odbc_connect=" + quote(raw, safe=""))
+        reader = cx.read_sql(url + "&lob_strategy=piecewise&query_timeout_secs=30",
+                             sql, return_type="arrow_stream", batch_size=BATCH)
+    try:
+        for batch in reader:
+            yield ORACLE["check"](batch, "arrow", names, None)
+    finally:
+        if not route.startswith("arrow"):
+            reader.close()
+
+
+def checks(db, route):
+    import arrow_odbc
+    import pyarrow as pa
+    import pyodbc
+
+    def small(sql, expected, names):
+        with closing(read(db, route, sql, names)) as chunks:
+            ORACLE["compare"](expected, [r for chunk in chunks for r in chunk], True)
+
+    for _, sql, rows, names in fixture_cases(db):
+        yield lambda q=sql, r=rows, n=names: small(q, r, n)
+
+    def stream(partial):
+        with closing(read(db, route, stream_sql(db), ["id", "payload", "long_text"])) as chunks:
+            check_stream(chunks, partial)
+            return time.monotonic()
+
+    def error():
+        try:
+            with closing(read(db, route, "select id from cx_m2_absent", ["id"])) as chunks:
+                list(chunks)
+        except (pyodbc.Error, arrow_odbc.Error, RuntimeError, pa.ArrowException):
+            small("select id from cx_odbc_edge where id=1", [(1,)], ["id"])
+            return
+        raise ValueError("silent error")
+
+    yield lambda: stream(True)
+    yield error
+    yield lambda: stream(False)
+
+
+def probe(db, route):
+    import arrow_odbc
+    import pyarrow as pa
+    import pyodbc
+
+    if (os.environ.get(f"CONNECTORX_{db.upper()}_TESTCONTAINER") != "1"
+            or urlsplit(os.environ[db.upper() + "_URL"]).hostname not in ("127.0.0.1", "localhost", "::1")
+            or sys.version_info[:2] != ((3, 10) if route.endswith("310") else (3, 11))):
+        raise ValueError("environment")
+    pyodbc.pooling = False
+    count = ("select count(*) from table(mon_get_connection(null,-1)) as t "
+             "where session_auth_id=current user" if db == "db2" else
+             "select count(*) from master..sysprocesses where suid=suser_id()")
+    with closing(pyodbc.connect(os.environ[db.upper()+"_ODBC_CONN"], autocommit=True,
+                                timeout=10)) as observer:
+        observer.timeout = 10
+        cursor = observer.cursor()
+        baseline = cursor.execute(count).fetchone()[0]
+        if baseline < 1:
+            raise ValueError("observer")
+        results = []
+        for index, check in enumerate(checks(db, route)):
+            result = "P"
+            close_start = None
+            try:
+                close_start = check()
+            except ValueError as exc:
+                result = "S" if str(exc) in ("schema", "timestamp", "labels") else "V"
+            except (pyodbc.Error, arrow_odbc.Error, pa.ArrowException, RuntimeError):
+                result = "R"
+            deadline = (close_start or time.monotonic()) + 10
+            gc.collect()
+            while cursor.execute(count).fetchone()[0] != baseline:
+                if time.monotonic() >= deadline:
+                    result = "L"
+                    break
+                time.sleep(0.05)
+            if time.monotonic() >= deadline:
+                result = "L"
+            if (index == 5 and result == "P"
+                    and resource.getrusage(resource.RUSAGE_SELF).ru_maxrss > 384 * 1024):
+                result = "B"
+            results.append(result)
+    print("".join(results))
+
+
+def observed(db, output):
+    records = [line for line in output.splitlines() if line.startswith("M2_MIG ")]
+    if len(records) != len(ROUTES) or not all(
+            re.fullmatch(rf"M2_MIG {db} {route} [PRSVLB]{{6}}", record)
+            for route, record in zip(ROUTES, records, strict=True)):
+        raise ValueError("incomplete migration matrix")
+    return records
+
+
+def qualify(db, observer):
+    with closing(observer.cursor()) as cursor:
+        seed(cursor, db)
+    for route in ROUTES:
+        python = os.environ["CONNECTORX_ALT_310"] if route.endswith("310") else sys.executable
+        result = subprocess.run([python, "-I", __file__, db, route], stdout=subprocess.PIPE,
+                                text=True, timeout=180, check=True)
+        flags = result.stdout.strip()
+        if not re.fullmatch("[PRSVLB]{6}", flags):
+            raise ValueError("invalid result")
+        print(f"M2_MIG {db} {route} {flags}", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        backend, client = sys.argv[1:]
+        if backend not in ("db2", "sybase") or client not in ROUTES:
+            raise ValueError("fixture")
+        probe(backend, client)
+    except Exception as error:
+        # Never report driver diagnostics or connection details.
+        trace = error.__traceback__
+        while trace.tb_next and trace.tb_next.tb_frame.f_code.co_filename == __file__:
+            trace = trace.tb_next
+        print(f"M2 site {client} {trace.tb_lineno}", file=sys.stderr)
+        raise SystemExit(1) from None

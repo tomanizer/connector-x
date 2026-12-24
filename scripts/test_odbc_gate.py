@@ -47,6 +47,20 @@ class GateTests(unittest.TestCase):
                 odbc_gate.vendor_metrics(invalid, "db2")
         self.assertEqual(odbc_gate.vendor_metrics("private\n" + valid, "db2"), valid)
 
+    def test_vendor_results_are_mandatory_and_exact(self):
+        for db, n in (("db2", 9), ("sybase", 11)):
+            v1 = [f"M2_ALT {db} {client} " + "P"*n
+                  for client in ("pyodbc", "arrow_odbc", "polars_odbc")]
+            v2 = [f"M2_MIG {db} {route} PPPPPP" for route in
+                  ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")]
+            evidence = "\n".join(v1 + v2)
+            odbc_gate.require_evidence(evidence, db)
+            for bad in (evidence.replace(v1[0], ""), evidence + "\n" + v2[0],
+                        evidence.replace(v2[-1], ""), evidence.replace("PP", "PV", 1),
+                        evidence.replace("generic PPP", "generic RPP")):
+                with self.subTest(db=db, bad=bad), self.assertRaises(SystemExit):
+                    odbc_gate.require_evidence(bad, db)
+
     def test_manual_smoke_reports_filters(self):
         self.assertIn("filtered 5", self.check(filtered=5, selected=("test_a", "test_b")))
 

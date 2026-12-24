@@ -121,6 +121,9 @@ def check(vendor, url):
         oracle["baseline"](vendor, os.environ[vendor.upper()+"_ODBC_CONN"])
         gc.collect()
         wait_empty(sessions, time.monotonic())
+        migration = runpy.run_path(str(Path(__file__).parent / "m2/migration.py"))
+        migration["qualify"](vendor, db)
+        wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
         # Keep the observer in autocommit. FreeTDS cannot switch modes
         # while the session counter still has an active result.

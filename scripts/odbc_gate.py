@@ -4,6 +4,8 @@ import re
 import subprocess
 import sys
 
+from m2.migration import observed
+
 SUMMARY = re.compile(
     r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
     r"(\d+) measured; (\d+) filtered out"
@@ -17,6 +19,20 @@ def vendor_metrics(output, backend):
     if len(matches) != 1:
         raise SystemExit("Missing or ambiguous vendor probe result")
     return matches[0]
+
+
+def require_evidence(output, backend):
+    width = {"db2": 9, "sybase": 11}[backend]
+    expected = [f"M2_ALT {backend} {client} " + "P"*width
+                for client in ("pyodbc", "arrow_odbc", "polars_odbc")]
+    if [line for line in output.splitlines() if line.startswith("M2_ALT ")] != expected:
+        raise SystemExit("Missing or failed independent reader qualification")
+    try:
+        matrix = observed(backend, output)
+    except ValueError:
+        raise SystemExit("Missing or malformed migration evidence") from None
+    if any(not row.endswith(" PPPPPP") for row in matrix):
+        raise SystemExit("Migration qualification failed")
 
 
 def run(target, features, minimum, live, selected=()):
@@ -38,6 +54,7 @@ def run(target, features, minimum, live, selected=()):
             f"failed {failed}, ignored {ignored}, skipped {skipped}, filtered {filtered}")
     print(line)
     for record in re.findall(
+            r"^M2_MIG (?:db2|sybase) (?:generic|dedicated|(?:rows|arrow)31[01]) [PRSVLB]{6}$|"
             r"M2_ALT (?:db2|sybase) (?:pyodbc|arrow_odbc|polars_odbc) [PRSV]{9,11}$|"
             r"M2_(?:V1 (?:db2|sybase) [0-9a-f]{64} total=\d+ failed=\d+ skipped=0|"
             r"FAIL (?:db2|sybase) (?:generic|dedicated) (?:ordered|empty|skew|d-?\d+) "
@@ -58,6 +75,8 @@ def run(target, features, minimum, live, selected=()):
             print("Unsupported timestamp/time digits", precision)
         for code in re.findall(r"readiness SQLSTATE [A-Z0-9]{5} native -?[0-9]+", output):
             print(code)
+        for line in re.findall(r"M2 site [a-z0-9_]+ [0-9]+$", output, re.M):
+            print(line)
         for line in re.findall(r"Vendor probe failed at line (\d+)", output):
             print("Vendor probe line", line)
         for line in re.findall(r"ASE fixture batch ending at line (\d+) failed", output):
@@ -68,7 +87,9 @@ def run(target, features, minimum, live, selected=()):
                 print("Diagnostic category", tag)
         raise SystemExit("ODBC coverage incomplete")
     if target == "test_odbc_route_compare" and live and os.environ.get("CONNECTORX_VENDOR_PYTHON"):
-        metrics = vendor_metrics(output, "db2" if "src_db2" in features else "sybase")
+        backend = "db2" if "src_db2" in features else "sybase"
+        require_evidence(output, backend)
+        metrics = vendor_metrics(output, backend)
         print(metrics)
         if "GITHUB_STEP_SUMMARY" in os.environ:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
