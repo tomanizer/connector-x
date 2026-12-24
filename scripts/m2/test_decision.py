@@ -51,6 +51,24 @@ class DecisionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate([r for r in self.records if r["round"] <= 5 or r["route"] != "upstream"])
 
+    def test_rejects_inconsistent_control_and_server_evidence(self):
+        for probe, field, changes in [
+            ("failure", "psycopg", {"exception": "RuntimeError"}),
+            ("failure", "fork", {"calls": 1}),
+            ("drop", "fork", {"calls": 0}),
+            ("read", "arrow", {"batches": 2}),
+            ("read", "arrow_stream", {"batches": 1}),
+            ("read", "arrow", {"db_ms": -1}),
+            ("read", "pandas", {"reads": 1.5}),
+            ("read", "polars", {"hits": False}),
+        ]:
+            records = list(self.records)
+            index = next(i for i, r in enumerate(records)
+                         if r["probe"] == probe and field in (r["kind"], r["route"]))
+            records[index] = dict(records[index], **changes)
+            with self.subTest(probe=probe, field=field, changes=changes), self.assertRaises(ValueError):
+                validate(records)
+
     def test_no_winner_without_eligible_comparator(self):
         rows = validate(self.records)
         for (route, kind, _, _), row in rows.items():

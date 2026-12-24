@@ -8,6 +8,12 @@ import sys
 
 from compare import SMALL, WIDTH, matrix, summary
 
+FAILURE_TYPES = {
+    "fork": "RuntimeError", "native": "RuntimeError", "upstream": "RuntimeError",
+    "prepare": "RuntimeError", "pyodbc": "ProgrammingError", "psycopg": "UndefinedTable",
+    "arrow_odbc": "Error", "polars_odbc": "Error",
+}
+
 
 def group(trials):
     records = defaultdict(list)
@@ -76,17 +82,22 @@ def validate(trials):
     for r in trials:
         if r["ok"] is not True or "error" in r:
             raise ValueError("failed qualification or trial")
-        numbers(r, "sessions", "recovery", "server_cpu", "calls", "samples")
-        if any(type(r[k]) is not int for k in ("sessions", "calls", "samples")) or not r["samples"]:
+        counts = ("sessions", "calls", "samples", "hits", "reads")
+        numbers(r, "recovery", "server_cpu", "db_ms", *counts)
+        if any(type(r[k]) is not int for k in counts) or not r["samples"]:
             raise ValueError("missing observation")
+        # trial() resets the counter and counts only SELECTs against bench.
+        if bool(r["calls"]) != (r["probe"] != "failure"):
+            raise ValueError("inconsistent database work")
         if r["probe"] == "failure":
-            if r.get("exception") not in ("RuntimeError", "ProgrammingError", "Error", "UndefinedTable"):
+            if r.get("exception") != FAILURE_TYPES[r["route"]]:
                 raise ValueError("missing failure evidence")
         elif r["probe"] == "drop":
             numbers(r, "close")
         else:
             numbers(r, "rps", "mibps", "rss", "cpu", "wall", "first", "verify", "batches")
             if (not r["rss"] or type(r["batches"]) is not int or not 1 <= r["batches"] <= r["rows"]
+                    or (r["batches"] > 1) != (r["kind"] == "arrow_stream")
                     or not 0 < r["first"] <= r["wall"]
                     or r["verify"] > r["wall"]
                     or not math.isclose(r["rps"], r["rows"] / r["wall"])

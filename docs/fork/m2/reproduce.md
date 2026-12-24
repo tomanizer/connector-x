@@ -26,6 +26,7 @@ workspace using the pinned inputs and the command above.
 Check the retained report on a host with the listed dependencies.
 
 ```sh
+sha256sum --check docs/fork/m2/study.sha256
 uv venv --python 3.11 .venv-m2
 uv pip install --python .venv-m2/bin/python --only-binary :all: --no-deps -r scripts/m2/requirements.txt
 .venv-m2/bin/python scripts/m2/test_compare.py
@@ -44,6 +45,12 @@ measurements and rates inconsistent with row counts or elapsed time.
 The original results table still reports blocked cases for diagnosis.
 The command recomputes each comparison on unrounded inputs and rounds
 only the displayed ratios.
+
+The decision replay checks the database counters, output batch counts,
+expected exception classes per pinned client, and cleanup observations.
+Only a successful read or partial read should record a query on the
+benchmark table. The negative control queries a missing table. Recheck
+these assumptions when changing clients or the experiment.
 
 The `all` scope includes native PostgreSQL. The supplementary `odbc` scope
 compares the fork and its prepared variant with Arrow ODBC, pyodbc and
