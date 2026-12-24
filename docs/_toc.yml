@@ -9,6 +9,7 @@ chapters:
     sections:
     - file: fork/reconciliation
     - file: fork/m1
+    - file: fork/m2
     - file: fork/operations
     - file: fork/evaluation
     - file: fork/m2/results

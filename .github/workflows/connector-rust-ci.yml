@@ -73,6 +73,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unixodbc unixodbc-dev odbc-postgresql libkrb5-dev libclang-dev
           python3 scripts/test_odbc_gate.py
+          python3 scripts/m2/test_oracle.py
+          python3 scripts/m2/test_migration.py
           python3 scripts/test_odbc_worker.py
           python3 scripts/odbc_runtime_smoke.py --summary "$GITHUB_STEP_SUMMARY"
       - name: Individual and combined features

@@ -2,6 +2,7 @@
 
 [Qualification](https://github.com/tomanizer/connector-x/issues/134) precedes
 [comparison and decision](https://github.com/tomanizer/connector-x/issues/135).
+See the [M2 register](m2.md) for the frozen cases and limits.
 Start with M1's pinned builds and [existing workloads](../benchmarks.md).
 The current DataFrame runner filters failed routes in `compare_group` and
 checks row and column counts, names and null counts. A sampled hash and a
