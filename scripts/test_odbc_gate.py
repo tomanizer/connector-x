@@ -83,6 +83,34 @@ class GateTests(unittest.TestCase):
     def test_manual_smoke_reports_filters(self):
         self.assertIn("filtered 5", self.check(filtered=5, selected=("test_a", "test_b")))
 
+    def test_hosted_vendor_job_cannot_fall_back_to_rust_only(self):
+        # A lost GITHUB_ENV export must not turn the required wheel checks off.
+        rust_only = subprocess.CompletedProcess(
+            [], 0, "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+        for backend in ("db2", "sybase"):
+            features = f"src_{backend} dst_arrow fptr src_odbc"
+            for env in ({"GITHUB_ACTIONS": "true"},
+                        {"GITHUB_ACTIONS": "true", "CONNECTORX_VENDOR_PYTHON": "python"},
+                        {"GITHUB_ACTIONS": "true", "CONNECTORX_ALT_310": "python3.10"}):
+                with (self.subTest(backend=backend, env=env), patch.dict(os.environ, env, clear=True),
+                      patch.object(subprocess, "run", return_value=rust_only) as launch):
+                    with self.assertRaisesRegex(SystemExit, "both installed probe interpreters"):
+                        odbc_gate.run("test_odbc_route_compare", features, 2, True)
+                    launch.assert_not_called()
+
+            hosted = {"GITHUB_ACTIONS": "true", "CONNECTORX_VENDOR_PYTHON": "python",
+                      "CONNECTORX_ALT_310": "python3.10"}
+            with (patch.dict(os.environ, hosted, clear=True),
+                  patch.object(subprocess, "run", return_value=rust_only),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(SystemExit, "ConnectorX qualification")):
+                odbc_gate.run("test_odbc_route_compare", features, 2, True)
+
+            # A developer can still run the local Rust-only test target.
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                    subprocess, "run", return_value=rust_only), contextlib.redirect_stdout(io.StringIO()):
+                odbc_gate.run("test_odbc_route_compare", features, 2, True)
+
 
 if __name__ == "__main__":
     unittest.main()

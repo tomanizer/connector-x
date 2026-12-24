@@ -59,6 +59,9 @@ def run(target, features, minimum, live, selected=()):
         env["RUST_LOG"] = "connectorx::sources::odbc_core=debug"
     if target != "test_odbc_route_compare" or not live:
         env.pop("CONNECTORX_VENDOR_PYTHON", None)
+    elif env.get("GITHUB_ACTIONS") == "true" and not (
+            env.get("CONNECTORX_VENDOR_PYTHON") and env.get("CONNECTORX_ALT_310")):
+        raise SystemExit("Hosted vendor qualification requires both installed probe interpreters")
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
@@ -114,7 +117,7 @@ def run(target, features, minimum, live, selected=()):
             if any(tag in line for line in output.splitlines() if "Err" in line):
                 print("Diagnostic category", tag)
         raise SystemExit("ODBC coverage incomplete")
-    if target == "test_odbc_route_compare" and live and os.environ.get("CONNECTORX_VENDOR_PYTHON"):
+    if env.get("CONNECTORX_VENDOR_PYTHON"):
         backend = "db2" if "src_db2" in features else "sybase"
         require_evidence(output, backend)
         metrics = vendor_metrics(output, backend)
