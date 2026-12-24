@@ -5,6 +5,11 @@ title: ConnectorX
 author: SFU-DB
 logo: logo.png
 
+# Preserve links to the M1 decision, audit and rollback sections.
+sphinx:
+  config:
+    myst_heading_anchors: 2
+
 # Force re-execution of notebooks on each build.
 # See https://jupyterbook.org/content/execute.html
 execute:
