@@ -55,8 +55,7 @@ def run(target, features, minimum, live, selected=()):
     if selected:
         command.extend(["--exact", *selected])
     env = os.environ.copy()
-    vendor_probe = target == "test_odbc_route_compare" and live
-    if not vendor_probe:
+    if target != "test_odbc_route_compare" or not live:
         env.pop("CONNECTORX_VENDOR_PYTHON", None)
     elif env.get("GITHUB_ACTIONS") == "true" and not (
             env.get("CONNECTORX_VENDOR_PYTHON") and env.get("CONNECTORX_ALT_310")):
@@ -112,7 +111,7 @@ def run(target, features, minimum, live, selected=()):
             if any(tag in line for line in output.splitlines() if "Err" in line):
                 print("Diagnostic category", tag)
         raise SystemExit("ODBC coverage incomplete")
-    if vendor_probe and env.get("CONNECTORX_VENDOR_PYTHON"):
+    if env.get("CONNECTORX_VENDOR_PYTHON"):
         backend = "db2" if "src_db2" in features else "sybase"
         require_evidence(output, backend)
         metrics = vendor_metrics(output, backend)
