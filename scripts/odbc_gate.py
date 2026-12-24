@@ -54,7 +54,10 @@ def run(target, features, minimum, live, selected=()):
             f"failed {failed}, ignored {ignored}, skipped {skipped}, filtered {filtered}")
     print(line)
     for record in re.findall(
-            r"^M2_MIG (?:db2|sybase) (?:generic|dedicated|(?:rows|arrow)31[01]) [PRSVLB]{6}$|"
+            r"^M2 (?:read|value) (?:generic|dedicated|(?:rows|arrow)31[01]) [0-5] "
+            r"(?:timeout|truncated|precision|unsupported|SQLGetData|22001|22003|HYT00|HY000|"
+            r"schema|labels|sequence|timestamp|key|value|incomplete|batch|silent error)$|"
+            r"^M2_(?:MIG|RANGE) (?:db2|sybase) (?:generic|dedicated|(?:rows|arrow)31[01]) [PRSVLB]{6}$|"
             r"M2_ALT (?:db2|sybase) (?:pyodbc|arrow_odbc|polars_odbc) [PRSV]{9,11}$|"
             r"M2_(?:V1 (?:db2|sybase) [0-9a-f]{64} total=\d+ failed=\d+ skipped=0|"
             r"FAIL (?:db2|sybase) (?:generic|dedicated) (?:ordered|empty|skew|d-?\d+) "

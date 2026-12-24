@@ -53,6 +53,8 @@ class GateTests(unittest.TestCase):
                   for client in ("pyodbc", "arrow_odbc", "polars_odbc")]
             v2 = [f"M2_MIG {db} {route} PPPPPP" for route in
                   ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")]
+            if db == "db2":
+                v2 += [x.replace("M2_MIG", "M2_RANGE") for x in v2]
             evidence = "\n".join(v1 + v2)
             odbc_gate.require_evidence(evidence, db)
             for bad in (evidence.replace(v1[0], ""), evidence + "\n" + v2[0],

@@ -9,6 +9,8 @@ class MigrationTests(unittest.TestCase):
         for vendor in ("db2", "sybase"):
             records = [f"M2_MIG {vendor} {route} PPPPPP" for route in
                        ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")]
+            if vendor == "db2":
+                records += [x.replace("M2_MIG", "M2_RANGE") for x in records]
             self.assertEqual(observed(vendor, "\n".join(records)), records)
             for bad in (records[:-1], records + records[:1], [*records[:-1], records[-1] + " secret"],
                         [*records[:-1], "M2_MIG db2 rows310 PPS"]):

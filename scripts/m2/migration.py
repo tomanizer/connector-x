@@ -4,7 +4,6 @@ import gc
 import os
 from pathlib import Path
 import re
-import resource
 import runpy
 import subprocess
 import sys
@@ -21,9 +20,9 @@ BATCH = 16
 
 def seed(cursor, db):
     # Only the existing Rust testcontainer has this private child and schema.
-    types = ("blob(128K), long_text clob(128K)" if db == "db2"
-             else "image null, long_text text")
-    cursor.execute(f"create table cx_m2_lobs (id int not null, payload {types} null)")
+    types = ("payload blob(128K), long_text clob(128K)" if db == "db2"
+             else "payload image null, long_text text null")
+    cursor.execute(f"create table cx_m2_lobs (id int not null, {types})")
     cursor.execute("insert into cx_m2_lobs values (1, ?, ?)", *LOB_ROW)
     cursor.execute("insert into cx_m2_lobs values (2, null, null)")
     length = "length" if db == "db2" else "datalength"
@@ -52,7 +51,7 @@ def fixture_cases(db):
     yield "temporal", sql, expected, ["created_at", "utc_offset"]
 
 
-def stream_sql(db):
+def stream_sql(db, windowed=False):
     if db == "db2":
         table, key, limit, bias = "RISK_SCHEMA.RISK_RESULTS", "TRADE_ID", 3, 1
     else:
@@ -61,8 +60,13 @@ def stream_sql(db):
     expr = " + ".join(f"({alias}.{key}-{bias})*{factor}"
                       for alias, factor in zip("abcde", (1, 6, 36, 216, 1296), strict=True))
     tables = ", ".join(f"{table} {alias}" for alias in "abcde")
-    return (f"select {expr} as id, t.payload, t.long_text from cx_m2_lobs t, {tables} "
-            f"where t.id=1 and e.{key}<={limit}")
+    sql = (f"select {expr} as id, t.payload, t.long_text from cx_m2_lobs t, {tables} "
+           f"where t.id=1 and e.{key}<={limit}")
+    if not windowed:
+        return [sql]
+    # One octet-identical, immutable fixture. Limit each cursor to 216 keys.
+    return [f"{sql} and d.{key}={d+bias} and e.{key}={e+bias}"
+            for e in range(3) for d in range(6)]
 
 
 def check_stream(chunks, partial=False):
@@ -86,6 +90,9 @@ def read(db, route, sql, names):
     import pyodbc
 
     raw = os.environ[db.upper() + "_ODBC_CONN"]
+    if db == "db2":
+        # IBM CLI can describe native BLOB/CLOB as standard ODBC long data.
+        raw = raw.rstrip(";") + ";LongDataCompat=1;"
     if route.startswith("rows"):
         with closing(pyodbc.connect(raw, autocommit=True, timeout=10)) as conn:
             conn.timeout = 30
@@ -108,6 +115,8 @@ def read(db, route, sql, names):
 
         url = (os.environ[db.upper() + "_URL"] if route == "dedicated"
                else "odbc:///?odbc_connect=" + quote(raw, safe=""))
+        if db == "db2" and route == "dedicated":
+            url += "&LongDataCompat=1"
         reader = cx.read_sql(url + "&lob_strategy=piecewise&query_timeout_secs=30",
                              sql, return_type="arrow_stream", batch_size=BATCH)
     try:
@@ -118,7 +127,7 @@ def read(db, route, sql, names):
             reader.close()
 
 
-def checks(db, route):
+def checks(db, route, windowed):
     import arrow_odbc
     import pyarrow as pa
     import pyodbc
@@ -130,8 +139,12 @@ def checks(db, route):
     for _, sql, rows, names in fixture_cases(db):
         yield lambda q=sql, r=rows, n=names: small(q, r, n)
 
+    def drain():
+        for statement in stream_sql(db, windowed):
+            yield from read(db, route, statement, ["id", "payload", "long_text"])
+
     def stream(partial):
-        with closing(read(db, route, stream_sql(db), ["id", "payload", "long_text"])) as chunks:
+        with closing(drain()) as chunks:
             check_stream(chunks, partial)
             return time.monotonic()
 
@@ -149,7 +162,8 @@ def checks(db, route):
     yield lambda: stream(False)
 
 
-def probe(db, route):
+def probe(db, route, windowed):
+    import resource
     import arrow_odbc
     import pyarrow as pa
     import pyodbc
@@ -170,15 +184,23 @@ def probe(db, route):
         if baseline < 1:
             raise ValueError("observer")
         results = []
-        for index, check in enumerate(checks(db, route)):
+        for index, check in enumerate(checks(db, route, windowed)):
             result = "P"
             close_start = None
             try:
                 close_start = check()
             except ValueError as exc:
+                if str(exc) in ("schema", "labels", "sequence", "timestamp", "key", "value",
+                                "incomplete", "batch", "silent error"):
+                    print(f"M2 value {route} {index} {exc}", file=sys.stderr)
                 result = "S" if str(exc) in ("schema", "timestamp", "labels") else "V"
-            except (pyodbc.Error, arrow_odbc.Error, pa.ArrowException, RuntimeError):
+            except (pyodbc.Error, arrow_odbc.Error, pa.ArrowException, RuntimeError) as exc:
                 result = "R"
+                for category in ("timeout", "truncated", "precision", "unsupported", "SQLGetData",
+                                 "22001", "22003", "HYT00", "HY000"):
+                    if category in str(exc):
+                        print(f"M2 read {route} {index} {category}", file=sys.stderr)
+                        break
             deadline = (close_start or time.monotonic()) + 10
             gc.collect()
             while cursor.execute(count).fetchone()[0] != baseline:
@@ -195,34 +217,39 @@ def probe(db, route):
     print("".join(results))
 
 
+def profiles(db):
+    return ("MIG", "RANGE") if db == "db2" else ("MIG",)
+
+
 def observed(db, output):
-    records = [line for line in output.splitlines() if line.startswith("M2_MIG ")]
-    if len(records) != len(ROUTES) or not all(
-            re.fullmatch(rf"M2_MIG {db} {route} [PRSVLB]{{6}}", record)
-            for route, record in zip(ROUTES, records, strict=True)):
+    records = [line for line in output.splitlines() if line.startswith(("M2_MIG ", "M2_RANGE "))]
+    keys = [f"M2_{mode} {db} {route}" for mode in profiles(db) for route in ROUTES]
+    if len(records) != len(keys) or not all(
+            re.fullmatch(rf"{key} [PRSVLB]{{6}}", record)
+            for key, record in zip(keys, records, strict=True)):
         raise ValueError("incomplete migration matrix")
     return records
 
 
-def qualify(db, observer):
-    with closing(observer.cursor()) as cursor:
-        seed(cursor, db)
-    for route in ROUTES:
-        python = os.environ["CONNECTORX_ALT_310"] if route.endswith("310") else sys.executable
-        result = subprocess.run([python, "-I", __file__, db, route], stdout=subprocess.PIPE,
-                                text=True, timeout=180, check=True)
-        flags = result.stdout.strip()
-        if not re.fullmatch("[PRSVLB]{6}", flags):
-            raise ValueError("invalid result")
-        print(f"M2_MIG {db} {route} {flags}", flush=True)
+def qualify(db):
+    for mode in profiles(db):
+        for route in ROUTES:
+            python = os.environ["CONNECTORX_ALT_310"] if route.endswith("310") else sys.executable
+            result = subprocess.run([python, "-I", __file__, db, route, mode],
+                                    stdout=subprocess.PIPE, text=True, timeout=180, check=True)
+            flags = result.stdout.strip()
+            if not re.fullmatch("[PRSVLB]{6}", flags):
+                raise ValueError("invalid result")
+            print(f"M2_{mode} {db} {route} {flags}", flush=True)
 
 
 if __name__ == "__main__":
+    client = "worker"
     try:
-        backend, client = sys.argv[1:]
-        if backend not in ("db2", "sybase") or client not in ROUTES:
+        backend, client, mode = sys.argv[1:]
+        if backend not in ("db2", "sybase") or client not in ROUTES or mode not in profiles(backend):
             raise ValueError("fixture")
-        probe(backend, client)
+        probe(backend, client, mode == "RANGE")
     except Exception as error:
         # Never report driver diagnostics or connection details.
         trace = error.__traceback__
