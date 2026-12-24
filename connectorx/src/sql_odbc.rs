@@ -63,6 +63,15 @@ fn words(sql: &str) -> Result<Vec<(usize, &str)>> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
+                // A SELECT can have a data-modifying CTE. Look at every
+                // nesting level before repeating it for bounds or partitions.
+                let word = &sql[start..i];
+                if ["insert", "update", "delete", "merge", "into"]
+                    .iter()
+                    .any(|keyword| word.eq_ignore_ascii_case(keyword))
+                {
+                    return Err(unsupported());
+                }
             }
             _ => {
                 i = start
@@ -121,7 +130,6 @@ fn split(sql: &str) -> Result<(&str, &str)> {
                 .iter()
                 .any(|k| is(i - 1, k)))
             || is(i, "top")
-            || is(i, "into")
             || is(i, "for")
             || is(i, "with")
             || is(i, "option")
@@ -194,6 +202,23 @@ mod tests {
             assert!(result.starts_with(prefix));
             assert!(result.contains(&format!("{body}\n)")));
         }
+    }
+
+    #[test]
+    fn never_repeat_writes_in_a_cte_when_looking_up_bounds_or_partitions() {
+        for sql in [
+            "WITH d AS (DELETE FROM t RETURNING id) SELECT id FROM d",
+            "with i as (insert into t values (1) returning id) select id from i",
+            "with u as (UpDaTe t set n = 3 returning id) select id from u",
+            "with d as (select id from final table (merge into t using u)) select id from d",
+        ] {
+            assert!(count_query(&CXQuery::naked(sql)).is_err());
+            assert!(get_partition_range_query(sql, "id").is_err());
+            assert!(single_col_partition_query(sql, "id", None, Some(10)).is_err());
+        }
+        let read =
+            "with q as (select 'delete' as \"update\", id from t /* insert */) select id from q";
+        assert!(get_partition_range_query(read, "id").is_ok());
     }
 
     #[test]

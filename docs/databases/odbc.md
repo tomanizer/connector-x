@@ -70,8 +70,10 @@ log connection strings. Use only trusted driver names, paths and attributes.
 
 ## Partitioning and limits
 
-Use a simple, non-null integer column for `partition_on`. ConnectorX wraps
-the original SELECT in a derived table for the range and partitions. Bounds
+Partition only read-only queries that are safe to repeat. Use a simple,
+non-null integer column for `partition_on`. ConnectorX wraps the original
+SELECT in a derived table for the range and partitions. It rejects
+data-modifying CTEs but cannot detect side effects in functions. Bounds
 must fit a signed 64-bit integer. Use explicit queries when SQL cannot be
 wrapped safely or the driver rejects derived tables. Multiple queries must
 return compatible columns in the same order. Rows can arrive out of order.
