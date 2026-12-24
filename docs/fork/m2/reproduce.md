@@ -31,7 +31,29 @@ uv pip install --python .venv-m2/bin/python --only-binary :all: --no-deps -r scr
 .venv-m2/bin/python scripts/m2/test_compare.py
 .venv-m2/bin/python scripts/m2/report.py docs/fork/m2 > /tmp/m2-review.csv
 diff -u docs/fork/m2/results.csv /tmp/m2-review.csv
+.venv-m2/bin/python scripts/m2/test_decision.py
+.venv-m2/bin/python scripts/m2/report.py docs/fork/m2 --decision > /tmp/m2-margins.csv
+diff -u docs/fork/m2/margins.csv /tmp/m2-margins.csv
 ```
+
+## Reading the decision table
+
+The decision command requires successful first-touch reads, measured
+trials and controls. It rejects missing peers in a repeat round, invalid
+measurements and rates inconsistent with row counts or elapsed time.
+The original results table still reports blocked cases for diagnosis.
+The command recomputes each comparison on unrounded inputs and rounds
+only the displayed ratios.
+
+The `all` scope includes native PostgreSQL. The supplementary `odbc` scope
+compares the fork and its prepared variant with Arrow ODBC, pyodbc and
+Polars ODBC where applicable. For each metric select the best eligible
+candidate and best eligible alternative independently. Exclude budget
+misses and persistent noise. A positive margin favours the fork. Divide
+the throughput gain or memory saving by the alternative's median. Noise
+is twice the larger relative MAD in the pair. A performance match
+qualifies if either gain reaches 20% and exceeds noise. This does not
+authorise adoption or extrapolation to another driver.
 
 ## Measurement boundaries
 

@@ -10,6 +10,20 @@ alternative at matching output, size and partition count. Neither
 performance metric reached the registered 20% threshold. These comparisons
 exclude failed budgets and persistently noisy alternatives.
 
+## Does the ODBC implementation itself win?
+
+No PostgreSQL comparison reached the registered threshold. Replaying
+the [matched margins](margins.csv) on 24 December puts the 1.13% lead
+on native PostgreSQL to pandas, inside the 3.17% variation threshold.
+The ODBC code did not contribute to that result.
+
+A second analysis restricts both sides to ODBC. Across 11 matches by
+output, size and partition count, the best eligible fork ODBC rate
+was 1.06% to 5.65% below the fastest eligible ODBC alternative. Its
+lowest peak memory was 12.93% to 20.13% above the leanest one. These
+are descriptive comparisons on the same retained data. Small margins
+can be inside the observed variation. They do not rank vendor databases.
+
 ## Scope and evidence
 
 [Hosted study](https://github.com/tomanizer/connector-x/actions/runs/50545491720/job/155962619021)
@@ -112,9 +126,13 @@ apply only to those settings. No buffered-mode speed claim is supported.
    passes. On any discrepancy stop the trial, revert the client selection
    and retain the failed synthetic case. Use reviewed revert PRs for any
    subsequently merged changes. Never reset published history.
-4. Review exceptions by 15 January 2027. The 19 December recheck against
-   RustSec `c5d0516f42507460e57f18636b3dccc07e4344cb` found 14 vulnerabilities,
+4. Review exceptions again by 15 January 2027. The 24 December check with
+   cargo-audit 0.23.0 and RustSec `c08b1bba91dd3eb3d82492550e15f8bb8f4defec`
+   found 14 vulnerability findings,
    four unsound and 16 unmaintained findings in core and 9, 4 and 13 in
-   Python. The [M1 restrictions](../m1.md) still apply. There is no
+   Python. Both raw audits returned failure. All 34 core and 26 Python
+   findings matched existing version-specific exceptions on the unchanged
+   locks. No new exceptions were granted. The [M1 restrictions](../m1.md)
+   still apply to isolated synthetic development tests only. There is no
    distribution, external deployment or expiry extension. Retain the
    third-party ASE image provenance caveat and separate licence review.
