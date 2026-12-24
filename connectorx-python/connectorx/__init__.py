@@ -65,9 +65,43 @@ SqlParam = Union[str, int, float, bool, None]
 _BackendT = TypeVar("_BackendT")
 
 
+_RAW_ODBC_PREFIXES = ("driver=", "dsn=", "filedsn=", "database=")
+
+
+def _odbc_to_pandas(table: pa.Table) -> pd.DataFrame:
+    # Arrow otherwise promotes nullable integers to float64, losing bits above 2**53.
+    import pandas as pd
+    import pyarrow as pa
+
+    nullable = {
+        column.type
+        for column in table.columns
+        if column.null_count and pa.types.is_integer(column.type)
+    }
+    if not nullable:
+        return table.to_pandas(date_as_object=False, split_blocks=False)
+    dtypes = {
+        typ: pd.api.types.pandas_dtype(
+            ("UInt" if pa.types.is_unsigned_integer(typ) else "Int") + str(typ.bit_width)
+        )
+        for typ in nullable
+    }
+    return table.to_pandas(
+        date_as_object=False, split_blocks=False, types_mapper=dtypes.get
+    )
+
+
+def _is_odbc(conn: str) -> bool:
+    # Raw ODBC values may contain colons, URL delimiters and other schemes.
+    prefix = conn.lstrip()[:10].lower()
+    return prefix.startswith((*_RAW_ODBC_PREFIXES, "odbc:", "odbc+"))
+
+
 def rewrite_conn(
     conn: str | ConnectionUrl, protocol: Protocol | None = None
 ) -> tuple[str, Protocol]:
+    if conn and _is_odbc(conn):
+        return conn, protocol or "binary"
     backend, connection_details = conn.split(":", 1) if conn else ("", "")
     is_redshift = "redshift" in backend and "-iam" not in backend
     if is_redshift:
@@ -212,7 +246,7 @@ def read_sql_pandas(
         partition_range=partition_range,
         partition_num=partition_num,
         index_col=index_col,
-        pre_execution_queries=pre_execution_queries,
+        pre_execution_query=pre_execution_queries,
         source_options=source_options,
         params=params,
     )
@@ -368,6 +402,8 @@ def read_sql(
     ==========
     conn
       the connection string, or dict of connection string mapping for a federated query.
+      ODBC requires a build with the ``odbc`` feature. Use an ODBC URL or a raw
+      driver-manager connection string. ODBC pandas reads require PyArrow.
     query
       a SQL query or a list of SQL queries.
     return_type
@@ -397,7 +433,7 @@ def read_sql(
     pre_execution_query
       SQL query or list of SQL queries executed before main query; can be used to set runtime
       configurations using SET statements (ALTER SESSION or PL/SQL blocks on Oracle); only
-      applicable for source "Postgres", "MySQL", "Oracle" and "MsSQL".
+      applicable for source "Postgres", "MySQL", "Oracle", "MsSQL" and "ODBC".
     source_options
       database-specific options that are not part of the connection string. Currently only
       ``MsSqlOptions`` for SQL Server, e.g. ``MsSqlOptions(access_token=token)`` to authenticate
@@ -411,7 +447,7 @@ def read_sql(
       ``read_sql(url, "SELECT * FROM t WHERE name = $1", params=[name])``. Use this instead of
       formatting values into the query, which allows SQL injection. Takes str, int, float, bool
       and None. With a list of queries, each one gets all the params. Not supported for federated
-      queries, DuckDB and TDengine.
+      queries, ODBC, DuckDB and TDengine.
     batch_size
       the maximum size of each batch when return type is `arrow_stream` or `arrow_c_stream`.
 
@@ -506,16 +542,25 @@ def read_sql(
     if return_type in {"modin", "dask", "pandas"}:
         try_import_module("pandas")
 
+        # ODBC already builds exact, typed Arrow batches. Convert those once,
+        # including nullable integers that cannot round-trip through float64.
+        odbc = _is_odbc(conn)
+        if odbc:
+            try_import_module("pyarrow")
         result = _read_sql(
             conn,
-            "pandas",
+            "arrow" if odbc else "pandas",
             queries=queries,
             protocol=protocol,
             partition_query=partition_query,
             pre_execution_queries=pre_execution_queries,
             source_options=source_options,
         )
-        df = reconstruct_pandas(result)
+        df = (
+            _odbc_to_pandas(reconstruct_arrow(result))
+            if odbc
+            else reconstruct_pandas(result)
+        )
 
         if index_col is not None:
             df.set_index(index_col, inplace=True)
@@ -862,6 +907,22 @@ class ConnectionUrl(Generic[_BackendT], str):
     @overload
     def __new__(
         cls,
+        *,
+        backend: Literal["odbc"],
+        driver: str | None = None,
+        dsn: str | None = None,
+        username: str = "",
+        password: str = "",
+        server: str = "",
+        port: int | None = None,
+        database: str = "",
+        database_options: dict[str, str] | None = None,
+    ) -> ConnectionUrl[Literal["odbc"]]:
+        """Build an ODBC URL with exactly one of driver or dsn."""
+
+    @overload
+    def __new__(
+        cls,
         raw_connection: str,
     ) -> ConnectionUrl:
         """
@@ -885,14 +946,64 @@ class ConnectionUrl(Generic[_BackendT], str):
         database: str = "",
         database_options: dict[str, str] | None = None,
         db_path: str | Path = "",
+        driver: str | None = None,
+        dsn: str | None = None,
     ) -> ConnectionUrl:
         if raw_connection is not None:
             return super().__new__(cls, raw_connection)
 
         assert backend
+        if backend != "odbc" and (driver is not None or dsn is not None):
+            raise ValueError("driver and dsn are ODBC options")
         if backend == "sqlite":
             db_path = urllib.parse.quote(str(db_path))
             connection = f"{backend}://{db_path}"
+        elif backend == "odbc":
+            if bool(driver) == bool(dsn):
+                raise ValueError(
+                    'ConnectionUrl(backend="odbc") requires exactly one of driver or dsn'
+                )
+            if port is not None and not server:
+                raise ValueError(
+                    'ConnectionUrl(backend="odbc") cannot set port without server'
+                )
+
+            options = dict(database_options or {})
+            reserved = {"driver", "dsn", "filedsn", "odbc_connect"}
+            if username:
+                reserved.add("uid")
+            if password:
+                reserved.add("pwd")
+            if database:
+                reserved.add("database")
+            if port is not None:
+                reserved.add("port")
+            if any(key.lower() in reserved for key in options):
+                raise ValueError("duplicate ODBC connection attribute")
+            options["driver" if driver else "dsn"] = driver or dsn or ""
+            if not server:
+                if username:
+                    options["UID"] = username
+                if password:
+                    options["PWD"] = password
+
+            netloc = ""
+            if server:
+                quoted_server = urllib.parse.quote(server, safe="[]:")
+                auth = ""
+                if username or password:
+                    auth = (
+                        urllib.parse.quote(username, safe="")
+                        + ":"
+                        + urllib.parse.quote(password, safe="")
+                        + "@"
+                    )
+                netloc = auth + quoted_server
+                if port is not None:
+                    netloc += f":{port}"
+
+            path = "/" + urllib.parse.quote(database, safe="") if database else "/"
+            connection = f"odbc://{netloc}{path}?" + urllib.parse.urlencode(options)
         else:
             username = urllib.parse.quote(username, safe="")
             password = urllib.parse.quote(password, safe="")
