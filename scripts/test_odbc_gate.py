@@ -12,6 +12,24 @@ import odbc_gate
 
 
 class GateTests(unittest.TestCase):
+    def test_traces_are_limited_to_the_invalid_query(self):
+        prepared = "ODBC metadata: prepared description"
+        fallback = "ODBC metadata: execute fallback"
+        def sample(route, event):
+            return (f"\nM2_BAD_BEGIN {route}\n[debug] {event}\nprivate\n"
+                    f"M2_BAD_END {route}\n{prepared}\n")
+
+        pair = sample("dedicated", fallback) + sample("generic", prepared)
+        self.assertEqual(odbc_gate.metadata_counts(pair + fallback, "sybase"), (1, 1, 2, 1))
+        self.assertEqual(odbc_gate.metadata_counts(pair * 2, "db2"), (2, 2, 4, 0))
+        for missing in ("", pair * 2, pair.replace("END", "BEGIN"),
+                        pair.replace("END generic", "END dedicated"),
+                        pair.replace(fallback, "no trace"),
+                        pair.replace(fallback, fallback + "\n" + prepared)):
+            with self.assertRaisesRegex(SystemExit, "Invalid metadata trace") as failure:
+                odbc_gate.metadata_counts(missing, "sybase")
+            self.assertNotIn("private", str(failure.exception))
+
     def check(self, passed=2, failed=0, ignored=0, filtered=0, text="", selected=(), live=True):
         summary = (f"test result: ok. {passed} passed; {failed} failed; {ignored} ignored; "
                    f"0 measured; {filtered} filtered out")

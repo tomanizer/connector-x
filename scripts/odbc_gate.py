@@ -14,6 +14,24 @@ SUMMARY = re.compile(
 )
 
 
+def metadata_counts(output, backend):
+    """Separate the serial #132 negative probes without retaining diagnostics."""
+    expected = ["dedicated", "generic"] * {"sybase": 1, "db2": 2}[backend]
+    prepared = "ODBC metadata: prepared description"
+    fallback = "ODBC metadata: execute fallback"
+    spans = re.findall(
+        r"^M2_BAD_BEGIN (dedicated|generic)\n(.*?)^M2_BAD_END \1$",
+        output, re.M | re.S)
+    if ([route for route, _ in spans] != expected
+            or output.count("M2_BAD_") != 2 * len(expected)
+            or any(s.count(prepared) + s.count(fallback) != 1 for _, s in spans)):
+        raise SystemExit("Invalid metadata trace")
+    targets = sum(s.count(prepared) for _, s in spans)
+    retries = len(spans) - targets
+    return (targets, retries, output.count(prepared) - targets,
+            output.count(fallback) - retries)
+
+
 def vendor_metrics(output, backend):
     pattern = (rf"^CX_VENDOR {re.escape(backend)} sessions=8 rss_kib=[0-9]+ "
                r"drop_ms=[0-9]+ worker_ms=[0-9]+ timeout_ms=[0-9]+$")
@@ -120,6 +138,9 @@ def run(target, features, minimum, live, selected=()):
     if env.get("CONNECTORX_VENDOR_PYTHON"):
         backend = "db2" if "src_db2" in features else "sybase"
         require_evidence(output, backend)
+        p, f, other_p, other_f = metadata_counts(output, backend)
+        print(f"M2_TRACE {backend} invalid_prepared={p} invalid_fallback={f} "
+              f"other_prepared={other_p} other_fallback={other_f}")
         metrics = vendor_metrics(output, backend)
         print(metrics)
         if "GITHUB_STEP_SUMMARY" in os.environ:

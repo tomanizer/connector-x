@@ -174,9 +174,18 @@ def checks(db, route, windowed):
             return time.monotonic()
 
     def error():
+        # Diagnostic build for #132. Mark only the missing-table request.
+        # Recovery is a valid read and must be counted outside this interval.
+        trace = route in ("dedicated", "generic")
         try:
-            with closing(read(db, route, "select id from cx_m2_absent", ["id"])) as chunks:
-                list(chunks)
+            if trace:
+                print(f"\nM2_BAD_BEGIN {route}", file=sys.stderr, flush=True)
+            try:
+                with closing(read(db, route, "select id from cx_m2_absent", ["id"])) as chunks:
+                    list(chunks)
+            finally:
+                if trace:
+                    print(f"\nM2_BAD_END {route}", file=sys.stderr, flush=True)
         except (pyodbc.Error, arrow_odbc.Error, RuntimeError, pa.ArrowException):
             small("select id from cx_odbc_edge where id=1", [(1,)], ["id"])
             return
