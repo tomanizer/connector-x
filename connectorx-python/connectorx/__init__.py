@@ -212,7 +212,7 @@ def read_sql_pandas(
         partition_range=partition_range,
         partition_num=partition_num,
         index_col=index_col,
-        pre_execution_queries=pre_execution_queries,
+        pre_execution_query=pre_execution_queries,
         source_options=source_options,
         params=params,
     )
