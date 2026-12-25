@@ -32,6 +32,8 @@ pub enum SourceType {
     ClickHouse,
     /// `taos://`, `taosws://` or `taoswss://` (TDengine through taosAdapter).
     TDengine,
+    /// `odbc://` or a raw driver-manager connection string.
+    Odbc,
     /// Any other scheme.
     Unknown,
 }
@@ -47,10 +49,24 @@ pub struct SourceConn {
     pub proto: String,
 }
 
+/// Whether `conn` is a connection string for an ODBC driver manager rather than a URL.
+pub(crate) fn is_raw_conn_string(conn: &str) -> bool {
+    conn.trim_start().split_once('=').is_some_and(|(key, _)| {
+        ["driver", "dsn", "filedsn", "database"]
+            .iter()
+            .any(|prefix| key.eq_ignore_ascii_case(prefix))
+    })
+}
+
 impl FromStr for SourceConn {
     type Err = ConnectorXError;
 
     fn from_str(conn: &str) -> Result<SourceConn> {
+        if is_raw_conn_string(conn) {
+            let mut url = Url::parse("odbc:///").expect("valid ODBC URL");
+            url.query_pairs_mut().append_pair("odbc_connect", conn);
+            return Ok(SourceConn::new(SourceType::Odbc, url, "binary".to_string()));
+        }
         let conn = protect_sqlite_dot_segments(conn);
         let conn = lift_postgres_empty_host(&conn);
         let old_url = Url::parse(&conn).map_err(|e| anyhow!("parse error: {}", e))?;
@@ -87,6 +103,7 @@ impl FromStr for SourceConn {
                 ))
             }
             "sqlite" => Ok(SourceConn::new(SourceType::SQLite, url, proto)),
+            "odbc" => Ok(SourceConn::new(SourceType::Odbc, url, proto)),
             "mysql" => Ok(SourceConn::new(SourceType::MySQL, url, proto)),
             "mssql" => Ok(SourceConn::new(SourceType::MsSQL, url, proto)),
             "oracle" => Ok(SourceConn::new(SourceType::Oracle, url, proto)),
@@ -234,6 +251,16 @@ fn lift_postgres_empty_host(conn: &str) -> std::borrow::Cow<'_, str> {
 mod tests {
     use super::SourceConn;
     use std::convert::TryFrom;
+
+    #[test]
+    fn raw_odbc_strings_are_recognised_in_every_build() {
+        // So that a build without ODBC reports the missing source and not a malformed URL.
+        for raw in ["DSN=Warehouse;", " driver={X};Server=h"] {
+            let source = SourceConn::try_from(raw).unwrap();
+            assert!(matches!(source.ty, super::SourceType::Odbc), "{raw}");
+        }
+        assert!(SourceConn::try_from("Server=h;DSN=Warehouse").is_err());
+    }
 
     /// The path the SQLite source opens: everything after `sqlite://`, percent-decoded.
     ///

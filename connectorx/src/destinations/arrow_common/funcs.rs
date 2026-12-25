@@ -1,10 +1,10 @@
 use super::arrow_assoc::ArrowAssoc;
-use super::Builder;
+use super::{ArrowTypeSystem, Builder, Result as DestinationResult};
 use crate::errors::Result;
-use crate::typesystem::{ParameterizedFunc, ParameterizedOn};
+use crate::typesystem::{ParameterizedFunc, ParameterizedOn, Realize};
 use anyhow::anyhow;
-use arrow::array::{ArrayBuilder, ArrayRef};
-use arrow::datatypes::Field;
+use arrow::array::{ArrayBuilder, ArrayRef, Decimal128Builder};
+use arrow::datatypes::{DataType as ArrowDataType, Field};
 
 pub struct FNewBuilder;
 
@@ -70,5 +70,29 @@ where
             T::field(header)
         }
         imp::<T>
+    }
+}
+
+/// The field for a column. Decimals have the precision and scale of the column, not of the type.
+pub(super) fn new_field(dt: ArrowTypeSystem, header: &str) -> DestinationResult<Field> {
+    match dt {
+        ArrowTypeSystem::Decimal128(nullable, precision, scale) => Ok(Field::new(
+            header,
+            ArrowDataType::Decimal128(precision, scale),
+            nullable,
+        )),
+        _ => Ok(Realize::<FNewField>::realize(dt)?(header)),
+    }
+}
+
+/// The builder for a column, see [`new_field`].
+pub(super) fn new_builder(dt: ArrowTypeSystem, nrows: usize) -> DestinationResult<Builder> {
+    match dt {
+        ArrowTypeSystem::Decimal128(_, precision, scale) => Ok(Box::new(
+            Decimal128Builder::with_capacity(nrows)
+                .with_precision_and_scale(precision, scale)
+                .map_err(anyhow::Error::from)?,
+        ) as Builder),
+        _ => Ok(Realize::<FNewBuilder>::realize(dt)?(nrows)),
     }
 }

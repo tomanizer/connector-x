@@ -79,6 +79,9 @@ impl_arrow_assoc!(i64, ArrowDataType::Int64, Int64Builder);
 impl_arrow_assoc!(f32, ArrowDataType::Float32, Float32Builder);
 impl_arrow_assoc!(f64, ArrowDataType::Float64, Float64Builder);
 impl_arrow_assoc!(bool, ArrowDataType::Boolean, BooleanBuilder);
+// The source validates the exact mantissa against its precision and scale.
+// new_field and new_builder supply the driver metadata for this column.
+impl_arrow_assoc!(i128, DEFAULT_ARROW_DECIMAL, Decimal128Builder);
 
 impl ArrowAssoc for Decimal {
     type Builder = Decimal128Builder;

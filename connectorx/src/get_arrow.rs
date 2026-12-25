@@ -7,6 +7,7 @@
     feature = "src_bigquery",
     feature = "src_clickhouse",
     feature = "src_tdengine",
+    feature = "src_odbc",
 ))]
 use crate::arrow_batch_iter::ArrowBatchIter;
 #[cfg(feature = "src_mysql")]
@@ -62,6 +63,19 @@ pub fn get_arrow_with_options(
     debug!("Protocol: {}", protocol);
 
     match source_conn.ty {
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => {
+            check_odbc_protocol(source_conn)?;
+            let source = OdbcSource::new(source_conn.conn.as_str(), queries.len())?;
+            let mut dispatcher = Dispatcher::<_, _, OdbcArrowTransport>::new(
+                source,
+                &mut destination,
+                queries,
+                origin_query,
+            );
+            dispatcher.set_pre_execution_queries(pre_execution_queries);
+            dispatcher.run()?;
+        }
         #[cfg(feature = "src_postgres")]
         SourceType::Postgres => {
             let (config, tls) = rewrite_tls_args(&source_conn.conn)?;
@@ -359,6 +373,7 @@ pub fn new_record_batch_iter(
         feature = "src_bigquery",
         feature = "src_clickhouse",
         feature = "src_tdengine",
+        feature = "src_odbc",
     )),
     allow(unused_variables, unreachable_code)
 )]
@@ -368,13 +383,14 @@ pub fn new_record_batch_iter_with_options(
     origin_query: Option<String>,
     queries: &[CXQuery<String>],
     batch_size: usize,
-    // Only the Postgres, MySQL, Oracle and MsSQL record batch iterators run pre-execution queries.
+    // Only the Postgres, MySQL, Oracle, MsSQL and ODBC record batch iterators run pre-execution queries.
     #[cfg_attr(
         not(any(
             feature = "src_postgres",
             feature = "src_mysql",
             feature = "src_oracle",
-            feature = "src_mssql_common"
+            feature = "src_mssql_common",
+            feature = "src_odbc"
         )),
         allow(unused_variables)
     )]
@@ -385,6 +401,14 @@ pub fn new_record_batch_iter_with_options(
     debug!("Protocol: {}", source_conn.proto);
 
     match source_conn.ty {
+        #[cfg(feature = "src_odbc")]
+        SourceType::Odbc => odbc_record_batch_iter(
+            source_conn,
+            origin_query,
+            queries,
+            batch_size,
+            pre_execution_queries,
+        )?,
         #[cfg(feature = "src_postgres")]
         SourceType::Postgres => postgres_record_batch_iter(
             source_conn,
@@ -658,6 +682,42 @@ fn mssql_record_batch_iter(
     iter
 }
 
+#[cfg(feature = "src_odbc")]
+#[throws(ConnectorXOutError)]
+fn check_odbc_protocol(source_conn: &SourceConn) {
+    if source_conn.proto != "binary" {
+        throw!(ConnectorXOutError::protocol_not_supported(
+            &source_conn.proto,
+            SourceType::Odbc,
+            &["binary"],
+        ));
+    }
+}
+
+/// [`new_record_batch_iter`] for ODBC.
+#[cfg(feature = "src_odbc")]
+#[throws(ConnectorXOutError)]
+fn odbc_record_batch_iter(
+    source_conn: &SourceConn,
+    origin_query: Option<String>,
+    queries: &[CXQuery<String>],
+    batch_size: usize,
+    pre_execution_queries: Option<&[String]>,
+) -> Box<dyn RecordBatchIterator> {
+    check_odbc_protocol(source_conn)?;
+    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let mut source = OdbcSource::new(source_conn.conn.as_str(), queries.len())?;
+    source.set_pre_execution_queries(pre_execution_queries);
+    let batch_iter = ArrowBatchIter::<_, OdbcArrowStreamTransport>::new(
+        source,
+        destination,
+        origin_query,
+        queries,
+    )?;
+    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    iter
+}
+
 /// [`new_record_batch_iter`] for Oracle.
 #[cfg(feature = "src_oracle")]
 #[throws(ConnectorXOutError)]
@@ -779,6 +839,12 @@ mod tests {
         assert!(err
             .to_string()
             .starts_with(&format!("Protocol \"{protocol}\"")));
+    }
+
+    #[cfg(feature = "src_odbc")]
+    #[test]
+    fn unsupported_odbc_protocol_is_an_error() {
+        assert_protocol_rejected("odbc:///?dsn=fixture", "csv", "Odbc", "binary");
     }
 
     #[cfg(feature = "src_postgres")]

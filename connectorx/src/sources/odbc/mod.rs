@@ -1,0 +1,578 @@
+//! Source implementation for databases with an ODBC driver.
+
+mod connection;
+mod convert;
+mod errors;
+mod rowset;
+mod typesystem;
+
+pub use self::connection::odbc_conn_string;
+pub use self::errors::OdbcSourceError;
+pub use self::typesystem::OdbcTypeSystem;
+
+use self::connection::{Connector, OdbcCursor, Opened, Permit};
+use self::rowset::{Quiet, RowSet};
+use self::typesystem::Column;
+use crate::{
+    data_order::DataOrder,
+    errors::ConnectorXError,
+    sources::{PartitionParser, Produce, Source, SourcePartition},
+    sql::CXQuery,
+    sql_odbc::{count_query, get_partition_range_query},
+};
+use anyhow::anyhow;
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use fehler::{throw, throws};
+use odbc_api::{
+    buffers::{AnySlice, BufferDesc, ColumnarAnyBuffer},
+    handles::CDataMut,
+    parameter::CElement,
+    sys::{Date, Timestamp},
+    Bit, BlockCursor, Cursor, CursorRow, Nullable, RowSetBuffer,
+};
+use std::sync::Arc;
+
+/// Memory for the rows that one partition fetches at a time.
+const MAX_FETCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Source for any database with an ODBC driver.
+pub struct OdbcSource {
+    connector: Arc<Connector>,
+    pre_execution_queries: Arc<[String]>,
+    origin_query: Option<String>,
+    queries: Vec<CXQuery<String>>,
+    names: Vec<String>,
+    schema: Vec<OdbcTypeSystem>,
+    /// The cursor that supplied the schema also supplies the rows of the first partition, so that
+    /// every query runs only once.
+    first: Option<(Opened, Vec<Column>)>,
+}
+
+impl OdbcSource {
+    /// Create a source from an `odbc://` URL or a driver-manager connection string.
+    ///
+    /// `_nconn` is unused: each partition opens its own connection, and the `max_connections`
+    /// parameter of the URL limits how many are open at a time.
+    #[throws(OdbcSourceError)]
+    pub fn new(conn: &str, _nconn: usize) -> Self {
+        Self {
+            connector: Arc::new(Connector::new(conn)?),
+            pre_execution_queries: Arc::new([]),
+            origin_query: None,
+            queries: vec![],
+            names: vec![],
+            schema: vec![],
+            first: None,
+        }
+    }
+}
+
+impl Source for OdbcSource {
+    const DATA_ORDERS: &'static [DataOrder] = &[DataOrder::RowMajor];
+    type Partition = OdbcSourcePartition;
+    type TypeSystem = OdbcTypeSystem;
+    type Error = OdbcSourceError;
+
+    #[throws(OdbcSourceError)]
+    fn set_data_order(&mut self, data_order: DataOrder) {
+        if !matches!(data_order, DataOrder::RowMajor) {
+            throw!(ConnectorXError::UnsupportedDataOrder(data_order));
+        }
+    }
+
+    fn set_queries<Q: ToString>(&mut self, queries: &[CXQuery<Q>]) {
+        self.queries = queries.iter().map(|q| q.map(Q::to_string)).collect();
+    }
+
+    fn set_origin_query(&mut self, query: Option<String>) {
+        self.origin_query = query;
+    }
+
+    fn set_pre_execution_queries(&mut self, queries: Option<&[String]>) {
+        self.pre_execution_queries = queries.unwrap_or_default().into();
+    }
+
+    #[throws(OdbcSourceError)]
+    fn fetch_metadata(&mut self) {
+        let query = self
+            .queries
+            .first()
+            .ok_or_else(|| anyhow!("ODBC needs at least one query"))?;
+        // An earlier cursor may hold the only connection that `max_connections` allows.
+        self.first = None;
+        let mut opened = self
+            .connector
+            .open(query.as_str(), &self.pre_execution_queries)?;
+        let columns = self.connector.describe(&mut opened.cursor)?;
+        self.names = columns.iter().map(|c| c.name.clone()).collect();
+        self.schema = columns.iter().map(|c| c.ty).collect();
+        self.first = Some((opened, columns));
+    }
+
+    #[throws(OdbcSourceError)]
+    fn result_rows(&mut self) -> Option<usize> {
+        match &self.origin_query {
+            Some(query) => Some(count(
+                &self.connector,
+                &CXQuery::naked(query),
+                &self.pre_execution_queries,
+            )?),
+            None => None,
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    fn schema(&self) -> Vec<Self::TypeSystem> {
+        self.schema.clone()
+    }
+
+    #[throws(OdbcSourceError)]
+    fn partition(self) -> Vec<Self::Partition> {
+        let mut first = self.first;
+        self.queries
+            .into_iter()
+            .map(|query| OdbcSourcePartition {
+                connector: Arc::clone(&self.connector),
+                pre_execution_queries: Arc::clone(&self.pre_execution_queries),
+                query,
+                schema: self.schema.clone(),
+                opened: first.take(),
+                nrows: 0,
+            })
+            .collect()
+    }
+}
+
+#[throws(OdbcSourceError)]
+fn count(connector: &Connector, query: &CXQuery<String>, pre_execution: &[String]) -> usize {
+    let [rows] = connector.integers(count_query(query)?.as_str(), pre_execution)?;
+    rows.and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow!("ODBC count query returned no row count"))?
+}
+
+/// Smallest and largest value of `col`, or zeros if it has none.
+#[throws(OdbcSourceError)]
+pub(crate) fn partition_range(
+    conn: &str,
+    query: &str,
+    col: &str,
+    pre_execution_queries: Option<&[String]>,
+) -> (i64, i64) {
+    let [min, max] = Connector::new(conn)?.integers(
+        &get_partition_range_query(query, col)?,
+        pre_execution_queries.unwrap_or_default(),
+    )?;
+    (min.unwrap_or(0), max.unwrap_or(0))
+}
+
+/// One query of an [`OdbcSource`].
+pub struct OdbcSourcePartition {
+    connector: Arc<Connector>,
+    pre_execution_queries: Arc<[String]>,
+    query: CXQuery<String>,
+    schema: Vec<OdbcTypeSystem>,
+    opened: Option<(Opened, Vec<Column>)>,
+    nrows: usize,
+}
+
+impl SourcePartition for OdbcSourcePartition {
+    type TypeSystem = OdbcTypeSystem;
+    type Parser<'a> = OdbcSourceParser;
+    type Error = OdbcSourceError;
+
+    #[throws(OdbcSourceError)]
+    fn result_rows(&mut self) {
+        self.nrows = count(&self.connector, &self.query, &self.pre_execution_queries)?;
+    }
+
+    #[throws(OdbcSourceError)]
+    fn parser(&mut self) -> OdbcSourceParser {
+        let (opened, columns) = match self.opened.take() {
+            Some(opened) => opened,
+            None => {
+                let mut opened = self
+                    .connector
+                    .open(self.query.as_str(), &self.pre_execution_queries)?;
+                let columns = self.connector.describe(&mut opened.cursor)?;
+                (opened, columns)
+            }
+        };
+        // The destination has the types of the first query. Reading others into them could change
+        // values, for example by cutting off a fraction.
+        let types: Vec<_> = columns.iter().map(|c| c.ty).collect();
+        if types != self.schema {
+            throw!(OdbcSourceError::SchemaMismatch {
+                expected: format!("{:?}", self.schema),
+                found: format!("{types:?}"),
+            });
+        }
+        OdbcSourceParser::new(opened, columns, &self.connector)?
+    }
+
+    fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    fn ncols(&self) -> usize {
+        self.schema.len()
+    }
+}
+
+/// How rows are read from the driver.
+enum Rows {
+    /// Many rows at a time, into buffers as large as the longest possible value.
+    Block(BlockCursor<OdbcCursor, RowSet>),
+    /// Value by value with `SQLGetData`, for columns without a useful maximum length.
+    Single(OdbcCursor),
+}
+
+/// Parser of an [`OdbcSourcePartition`].
+pub struct OdbcSourceParser {
+    rows: Quiet<Rows>,
+    // Declared after `rows`, so that the connection is closed first.
+    _permit: Option<Permit>,
+    columns: Vec<Column>,
+    cells: Vec<Cells>,
+    row: usize,
+    col: usize,
+    fetch_size: usize,
+    lossy: bool,
+}
+
+impl OdbcSourceParser {
+    #[throws(OdbcSourceError)]
+    fn new(opened: Opened, columns: Vec<Column>, connector: &Connector) -> Self {
+        let row_bytes = columns
+            .iter()
+            .fold(0_usize, |sum, c| sum.saturating_add(c.row_bytes()));
+        let rows = if connector.fetch_size == 1
+            // Fetching rows in bulk does not pay off for fewer rows than this.
+            || row_bytes > MAX_FETCH_BYTES / 64
+            || columns.iter().any(|c| c.unbounded)
+        {
+            Rows::Single(opened.cursor.into_inner())
+        } else {
+            let capacity = connector.fetch_size.min(MAX_FETCH_BYTES / row_bytes.max(1));
+            let buffer =
+                ColumnarAnyBuffer::try_from_descs(capacity, columns.iter().map(|c| c.desc))?;
+            Rows::Block(
+                opened
+                    .cursor
+                    .into_inner()
+                    .bind_buffer(RowSet::new(buffer))?,
+            )
+        };
+        Self {
+            rows: Quiet::new(rows),
+            _permit: opened.permit,
+            cells: columns.iter().map(|c| Cells::new(c.ty)).collect(),
+            columns,
+            row: 0,
+            col: 0,
+            fetch_size: connector.fetch_size,
+            lossy: connector.replace_invalid_text,
+        }
+    }
+
+    fn next_position(&mut self) -> (usize, usize) {
+        let position = (self.row, self.col);
+        self.col += 1;
+        if self.col == self.columns.len() {
+            self.col = 0;
+            self.row += 1;
+        }
+        position
+    }
+}
+
+impl PartitionParser<'_> for OdbcSourceParser {
+    type TypeSystem = OdbcTypeSystem;
+    type Error = OdbcSourceError;
+
+    #[throws(OdbcSourceError)]
+    fn fetch_next(&mut self) -> (usize, bool) {
+        self.row = 0;
+        self.col = 0;
+        self.cells.iter_mut().for_each(Cells::clear);
+        let lossy = self.lossy;
+        let columns = self.columns.iter().zip(&mut self.cells);
+
+        match &mut *self.rows {
+            Rows::Block(cursor) => match cursor.fetch()? {
+                Some(batch) => {
+                    if batch.has_failed_row() {
+                        throw!(anyhow!(
+                            "the ODBC driver could not read a row. Set fetch_size=1 to see its error code"
+                        ));
+                    }
+                    // Drivers need not report this in another way.
+                    if let Some(truncated) = batch.find_truncation() {
+                        throw!(invalid_value(
+                            &self.columns[truncated.buffer_index],
+                            "it is longer than the driver declared. CAST it to a longer type or set fetch_size=1"
+                        ));
+                    }
+                    let batch = &batch.buffer;
+                    for (i, (column, cells)) in columns.enumerate() {
+                        cells
+                            .extend(batch.column(i), column.ty, lossy)
+                            .map_err(|reason| invalid_value(column, reason))?;
+                    }
+                    (batch.num_rows(), false)
+                }
+                None => (0, true),
+            },
+            Rows::Single(cursor) => {
+                let mut columns: Vec<_> = columns.collect();
+                let (mut n, mut bytes) = (0, 0);
+                while n < self.fetch_size && bytes < MAX_FETCH_BYTES {
+                    let mut row = match cursor.next_row()? {
+                        Some(row) => row,
+                        None => return (n, true),
+                    };
+                    for (i, (column, cells)) in columns.iter_mut().enumerate() {
+                        bytes += cells.push(&mut row, i as u16 + 1, column, lossy)?;
+                    }
+                    n += 1;
+                }
+                (n, false)
+            }
+        }
+    }
+}
+
+fn invalid_value(column: &Column, reason: &'static str) -> OdbcSourceError {
+    OdbcSourceError::InvalidValue {
+        column: column.name.clone(),
+        ty: format!("{:?}", column.ty),
+        reason,
+    }
+}
+
+macro_rules! impl_cells {
+    ($($V:ident($T:ty)),+ $(,)?) => {
+        /// Fetched values of one column.
+        enum Cells {
+            $($V(Vec<Option<$T>>),)+
+        }
+
+        impl Cells {
+            fn clear(&mut self) {
+                match self {
+                    $(Self::$V(values) => values.clear(),)+
+                }
+            }
+        }
+
+        $(
+            impl<'r> Produce<'r, Option<$T>> for OdbcSourceParser {
+                type Error = OdbcSourceError;
+
+                #[throws(OdbcSourceError)]
+                fn produce(&'r mut self) -> Option<$T> {
+                    let (row, col) = self.next_position();
+                    match &mut self.cells[col] {
+                        Cells::$V(values) => values[row].take(),
+                        _ => throw!(ConnectorXError::cannot_produce::<$T>(None)),
+                    }
+                }
+            }
+
+            impl<'r> Produce<'r, $T> for OdbcSourceParser {
+                type Error = OdbcSourceError;
+
+                #[throws(OdbcSourceError)]
+                fn produce(&'r mut self) -> $T {
+                    let value: Option<$T> = self.produce()?;
+                    value.ok_or_else(|| anyhow!("unexpected NULL in ODBC column"))?
+                }
+            }
+        )+
+    };
+}
+
+impl_cells!(
+    BigInt(i64),
+    UBigInt(u64),
+    Real(f32),
+    Double(f64),
+    Decimal(i128),
+    Bit(bool),
+    Text(String),
+    Binary(Vec<u8>),
+    Date(NaiveDate),
+    Time(NaiveTime),
+    Timestamp(NaiveDateTime),
+);
+
+impl Cells {
+    fn new(ty: OdbcTypeSystem) -> Self {
+        match ty {
+            OdbcTypeSystem::BigInt(_) => Self::BigInt(vec![]),
+            OdbcTypeSystem::UBigInt(_) => Self::UBigInt(vec![]),
+            OdbcTypeSystem::Real(_) => Self::Real(vec![]),
+            OdbcTypeSystem::Double(_) => Self::Double(vec![]),
+            OdbcTypeSystem::Decimal(..) => Self::Decimal(vec![]),
+            OdbcTypeSystem::Bit(_) => Self::Bit(vec![]),
+            OdbcTypeSystem::Text(_) => Self::Text(vec![]),
+            OdbcTypeSystem::Binary(_) => Self::Binary(vec![]),
+            OdbcTypeSystem::Date(_) => Self::Date(vec![]),
+            OdbcTypeSystem::Time(_) => Self::Time(vec![]),
+            OdbcTypeSystem::Timestamp(_) => Self::Timestamp(vec![]),
+        }
+    }
+
+    /// Append a value that the driver returned as text.
+    fn push_text(
+        &mut self,
+        text: Option<&[u8]>,
+        ty: OdbcTypeSystem,
+        lossy: bool,
+    ) -> Result<(), &'static str> {
+        fn parse<T>(
+            values: &mut Vec<Option<T>>,
+            text: Option<&[u8]>,
+            f: impl FnOnce(&[u8]) -> Option<T>,
+        ) -> Result<(), &'static str> {
+            values.push(match text {
+                Some(text) => Some(f(text).ok_or("the value does not fit this type exactly")?),
+                None => None,
+            });
+            Ok(())
+        }
+        match (self, ty) {
+            (Self::Text(values), _) => values.push(match text {
+                Some(text) if lossy => Some(String::from_utf8_lossy(text).into_owned()),
+                Some(text) => Some(std::str::from_utf8(text).map_err(|_| INVALID_TEXT)?.into()),
+                None => None,
+            }),
+            (Self::Decimal(values), OdbcTypeSystem::Decimal(_, precision, scale)) => {
+                parse(values, text, |t| {
+                    convert::parse_decimal(t, precision, scale)
+                })?
+            }
+            (Self::Time(values), _) => parse(values, text, convert::parse_time)?,
+            (Self::UBigInt(values), _) => parse(values, text, |t| {
+                std::str::from_utf8(t).ok()?.trim().parse().ok()
+            })?,
+            _ => return Err("the driver returned text"),
+        }
+        Ok(())
+    }
+
+    fn push_wide(&mut self, text: Option<&[u16]>, lossy: bool) -> Result<(), &'static str> {
+        let Self::Text(values) = self else {
+            return Err("the driver returned text");
+        };
+        values.push(match text {
+            Some(text) if lossy => Some(String::from_utf16_lossy(text)),
+            Some(text) => Some(String::from_utf16(text).map_err(|_| INVALID_TEXT)?),
+            None => None,
+        });
+        Ok(())
+    }
+
+    /// Append the fetched rows of a bound column.
+    fn extend(
+        &mut self,
+        slice: AnySlice<'_>,
+        ty: OdbcTypeSystem,
+        lossy: bool,
+    ) -> Result<(), &'static str> {
+        match (&mut *self, slice) {
+            (Self::BigInt(v), AnySlice::NullableI64(s)) => v.extend(s.map(|x| x.copied())),
+            (Self::Real(v), AnySlice::NullableF32(s)) => v.extend(s.map(|x| x.copied())),
+            (Self::Double(v), AnySlice::NullableF64(s)) => v.extend(s.map(|x| x.copied())),
+            (Self::Bit(v), AnySlice::NullableBit(s)) => v.extend(s.map(|x| x.map(|x| x.as_bool()))),
+            (Self::Binary(v), AnySlice::Binary(s)) => {
+                v.extend(s.iter().map(|x| x.map(<[u8]>::to_vec)))
+            }
+            (Self::Date(v), AnySlice::NullableDate(s)) => {
+                for x in s {
+                    v.push(
+                        x.map(|x| convert::date(x).ok_or(INVALID_DATE))
+                            .transpose()?,
+                    );
+                }
+            }
+            (Self::Timestamp(v), AnySlice::NullableTimestamp(s)) => {
+                for x in s {
+                    v.push(
+                        x.map(|x| convert::timestamp(x).ok_or(INVALID_DATE))
+                            .transpose()?,
+                    );
+                }
+            }
+            (_, AnySlice::Text(s)) => {
+                for x in s.iter() {
+                    self.push_text(x, ty, lossy)?;
+                }
+            }
+            (_, AnySlice::WText(s)) => {
+                for x in s.iter() {
+                    self.push_wide(x.map(|x| x.as_slice()), lossy)?;
+                }
+            }
+            _ => return Err("unexpected buffer type"),
+        }
+        Ok(())
+    }
+
+    /// Read and append one value, and return its approximate size in bytes.
+    #[throws(OdbcSourceError)]
+    fn push(&mut self, row: &mut CursorRow<'_>, i: u16, column: &Column, lossy: bool) -> usize {
+        fn get<T>(row: &mut CursorRow<'_>, i: u16) -> Result<Option<T>, odbc_api::Error>
+        where
+            T: Default,
+            Nullable<T>: CElement + CDataMut,
+        {
+            let mut value = Nullable::<T>::null();
+            row.get_data(i, &mut value)?;
+            Ok(value.into_opt())
+        }
+        let invalid = |reason| invalid_value(column, reason);
+        match (&mut *self, column.desc) {
+            (Self::BigInt(v), _) => v.push(get(row, i)?),
+            (Self::Real(v), _) => v.push(get(row, i)?),
+            (Self::Double(v), _) => v.push(get(row, i)?),
+            (Self::Bit(v), _) => v.push(get::<Bit>(row, i)?.map(|x| x.as_bool())),
+            (Self::Date(v), _) => v.push(
+                get::<Date>(row, i)?
+                    .map(|x| convert::date(&x).ok_or_else(|| invalid(INVALID_DATE)))
+                    .transpose()?,
+            ),
+            (Self::Timestamp(v), _) => v.push(
+                get::<Timestamp>(row, i)?
+                    .map(|x| convert::timestamp(&x).ok_or_else(|| invalid(INVALID_DATE)))
+                    .transpose()?,
+            ),
+            (Self::Binary(v), _) => {
+                let mut bytes = vec![];
+                let value = row.get_binary(i, &mut bytes)?.then_some(bytes);
+                let size = value.as_ref().map_or(0, Vec::len);
+                v.push(value);
+                return size;
+            }
+            (_, BufferDesc::WText { .. }) => {
+                let mut text = vec![];
+                let value = row.get_wide_text(i, &mut text)?.then_some(&text[..]);
+                self.push_wide(value, lossy).map_err(invalid)?;
+                return text.len() * 2;
+            }
+            _ => {
+                let mut text = vec![];
+                let value = row.get_text(i, &mut text)?.then_some(&text[..]);
+                self.push_text(value, column.ty, lossy).map_err(invalid)?;
+                return text.len();
+            }
+        }
+        16
+    }
+}
+
+const INVALID_TEXT: &str =
+    "the text is not valid Unicode. Set replace_invalid_text=true to replace invalid characters";
+const INVALID_DATE: &str = "the value is not a valid date, or is more precise than microseconds";
