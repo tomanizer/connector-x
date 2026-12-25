@@ -1,0 +1,152 @@
+# ODBC
+
+ODBC lets ConnectorX read through an installed database driver. It is an
+opt-in build. The standard Python wheel does not link an ODBC driver manager.
+
+## Build
+
+Install a driver manager and a database driver of the same architecture as
+your application. For example, on Ubuntu install `unixodbc-dev` and
+`odbc-postgresql`. On macOS install `unixodbc` and make its library directory
+visible to the linker. Windows provides the ODBC driver manager. ConnectorX
+does not bundle drivers.
+
+From a source checkout, build the Python extension with the extra feature.
+
+```sh
+cd connectorx-python
+uv sync --frozen
+uv run maturin develop --uv --release --locked --features odbc
+```
+
+Rust users can enable `src_odbc` and `dst_arrow` with the default `fptr`
+dispatcher. These features are separate from the Python `odbc` flag.
+
+## Connect and read
+
+Use a data source name (DSN) configured in the driver manager, or specify the
+registered driver name, server and database. Pass credentials separately to
+`ConnectionUrl` so it can escape each component.
+
+```python
+import os
+import connectorx as cx
+
+dsn = cx.ConnectionUrl(backend="odbc", dsn="Warehouse")
+conn = cx.ConnectionUrl(
+    backend="odbc",
+    driver="PostgreSQL Unicode",
+    server="localhost",
+    port=5432,
+    database="warehouse",
+    username=os.environ["DB_USER"],
+    password=os.environ["DB_PASSWORD"],
+    database_options={"max_connections": "2", "query_timeout_secs": "30"},
+)
+
+sql = "SELECT id, amount FROM sales"
+frame = cx.read_sql(dsn, sql, index_col="id")
+table = cx.read_sql(conn, sql, return_type="arrow")
+with cx.read_sql(conn, sql, return_type="arrow_stream", batch_size=1024) as reader:
+    for batch in reader:
+        print(batch.num_rows)
+```
+
+`odbc:///?dsn=Warehouse` and the raw driver-manager string `DSN=Warehouse;`
+are also valid. Raw strings must start with `Driver=`, `DSN=`, `FileDSN=` or
+`Database=`. In a URL, an absolute database path needs a second slash, as in
+`odbc:////data/x.db?driver=SQLite3`. To combine a raw string with ConnectorX
+options, use a URL with a percent-encoded `odbc_connect` parameter instead of a
+driver or DSN.
+
+Do not log connection strings. Errors contain only the codes of driver
+messages, as the messages can repeat credentials and values. Use only trusted
+driver names, paths and attributes.
+
+- Every return type works: pandas (the default), Arrow, Arrow streams and Polars. pandas is
+  converted from Arrow, so it requires PyArrow.
+- Each query runs once. The first one also supplies the column names and types, so it runs before
+  the others start.
+- A stream raises an error if a query fails partway. The end of a stream always means that it is
+  complete.
+- `params`, `get_meta` and federated queries do not support ODBC.
+
+## Partitioning
+
+Pass a list of queries, or `partition_on` with an integer column. ConnectorX then wraps the query
+in a derived table to find the range and to select each partition. It rejects queries that it
+cannot wrap safely, such as those with several statements, `TOP`, `FOR UPDATE` or a CTE that
+writes. Pass a list of queries instead. SQL Server does not allow `ORDER BY` in a derived table.
+
+ConnectorX matches the columns of the partitions by position. All must return the same types;
+ConnectorX raises an error rather than convert between them. `pre_execution_query` runs on every
+connection, including the one that looks up the range.
+
+## Options
+
+Pass these as URL query parameters or in `database_options`. ConnectorX sends all other parameters
+to the driver. Use `server_key` if the driver has another name for `Server`. Some drivers ignore
+`Port`. For SQL Server, write the port as part of the server: `server="host,1433"`.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `max_connections` | one per partition | Connections that this read opens at a time. |
+| `fetch_size` | 1024 | Rows to fetch from the driver at a time, at most 65,536. ConnectorX fetches fewer if they would need over 64 MiB. |
+| `login_timeout_secs`, `query_timeout_secs` | none | Timeouts to request from the driver. Drivers can ignore them. |
+| `type_fallback_to_varchar` | `false` | Read columns of an unknown type as text. |
+| `replace_invalid_text` | `false` | Replace invalid Unicode with U+FFFD. Otherwise it is an error. |
+
+If any column is very wide, or is of a `LONG` type or an unknown length, ConnectorX reads the result
+one value at a time. This is slower than fetching rows in bulk. If such a column is short, cast it
+to a type with a length, such as `VARCHAR(100)`. In turn, a value that is longer than the driver
+declared is an error. Set `fetch_size=1` to read every column one value at a time. For example, the
+PostgreSQL driver declares 255 characters for a `varchar` without a length.
+
+## Types
+
+| ODBC | Arrow | pandas |
+| --- | --- | --- |
+| `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT` | `Int64` | `Int64` |
+| `BIGINT UNSIGNED` | `UInt64` | `UInt64` |
+| `REAL` | `Float32` | `float32` |
+| `FLOAT`, `DOUBLE` | `Float64` | `float64` |
+| `DECIMAL(p, s)`, `NUMERIC(p, s)` | `Decimal128(p, s)` | `decimal.Decimal` |
+| `BIT` | `Boolean` | `boolean` |
+| `CHAR`, `VARCHAR`, `LONGVARCHAR` and their wide forms | `Utf8` | `object` or `str` |
+| `BINARY`, `VARBINARY`, `LONGVARBINARY` | `LargeBinary` | `object` |
+| `DATE` | `Date32` | `datetime64` |
+| `TIME` | `Time64(us)` | `object` |
+| `TIMESTAMP` | `Timestamp(us)` | `datetime64` |
+
+A value that does not fit its type exactly is an error, as are decimals of more than 38 digits and
+times more precise than microseconds, such as SQL Server's default `datetime2`. Cast those in the
+query.
+
+ConnectorX sees only what the driver reports. For example, the PostgreSQL driver returns `boolean`
+as the text `1` or `0` unless `BoolsAsChar=0` is set, and converts `timestamptz` to the time zone
+of the session. With that driver, dates and timestamps before the year 1 or after 9999, and `infinity`, come back as
+other dates without an error. Cast such columns to text.
+
+On Linux and macOS, `CHAR` and `VARCHAR` must arrive as UTF-8. Some drivers convert them to the
+encoding of the client, which you may have to set, for example with `NLS_LANG` for Oracle.
+
+Some drivers load the whole result before they return the first row, which defeats the purpose of
+a stream. For the PostgreSQL driver, set `UseDeclareFetch=1` to avoid that.
+
+## Test with PostgreSQL
+
+With Docker and the PostgreSQL Unicode ODBC driver installed, run these
+commands from the repository root. Set `POSTGRES_ODBC_DRIVER` to the
+registered name or full driver path if it differs. The second command uses
+the ODBC-enabled Python environment built above.
+
+```sh
+python3 scripts/odbc_postgres.py cargo test --locked -p connectorx \
+  --no-default-features --features "src_odbc dst_arrow fptr" \
+  --lib --test test_odbc -- --nocapture --test-threads=1
+python3 scripts/odbc_postgres.py connectorx-python/.venv/bin/python -m pytest \
+  connectorx-python/connectorx/tests/test_{connection_url,odbc}.py
+```
+
+The helper starts a loopback-only PostgreSQL 16 container, seeds synthetic rows, runs the command
+and stops the container.

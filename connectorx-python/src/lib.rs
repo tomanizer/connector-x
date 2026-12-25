@@ -42,7 +42,10 @@ static START: Once = Once::new();
 #[pymodule]
 fn connectorx(_: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     START.call_once(|| {
-        let _ = env_logger::try_init();
+        // odbc_api logs driver messages, which can contain credentials, SQL text and values.
+        let _ = env_logger::Builder::from_default_env()
+            .filter_module("odbc_api", log::LevelFilter::Off)
+            .try_init();
     });
 
     m.add_wrapped(wrap_pyfunction!(read_sql))?;

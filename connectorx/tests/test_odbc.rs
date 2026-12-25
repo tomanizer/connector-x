@@ -1,0 +1,642 @@
+#![cfg(all(feature = "src_odbc", feature = "dst_arrow"))]
+//! The live tests need the database that `scripts/odbc_postgres.py` starts.
+
+use arrow::{
+    array::{AsArray, RecordBatch},
+    datatypes::Decimal128Type,
+    util::display::array_value_to_string,
+};
+use connectorx::{
+    get_arrow::{get_arrow, new_record_batch_iter},
+    params::{bind_params, SqlParam},
+    partition::{partition, PartitionQuery},
+    prelude::*,
+    sources::{
+        odbc::{odbc_conn_string, OdbcSource},
+        Source, SourcePartition,
+    },
+    sql::CXQuery,
+};
+use std::time::{Duration, Instant};
+
+/// URL of the seeded PostgreSQL database.
+fn fixture() -> Option<String> {
+    if std::env::var("CONNECTORX_ODBC_TESTCONTAINER").as_deref() == Ok("1") {
+        return Some(std::env::var("ODBC_URL").expect("ODBC_URL"));
+    }
+    eprintln!("CONNECTORX_SKIP: needs the PostgreSQL ODBC fixture");
+    None
+}
+
+macro_rules! fixture {
+    () => {
+        match fixture() {
+            Some(url) => url,
+            None => return,
+        }
+    };
+}
+
+fn queries<Q: AsRef<str>>(sql: &[Q]) -> Vec<CXQuery<String>> {
+    sql.iter().map(|q| CXQuery::naked(q.as_ref())).collect()
+}
+
+fn table<Q: AsRef<str>>(url: &str, sql: &[Q], pre: &[String]) -> Result<Vec<RecordBatch>, String> {
+    let conn = parse_source(url, None).unwrap();
+    let destination =
+        get_arrow(&conn, None, &queries(sql), Some(pre)).map_err(|e| e.to_string())?;
+    destination.arrow().map_err(|e| e.to_string())
+}
+
+fn stream<Q: AsRef<str>>(url: &str, sql: &[Q], pre: &[String]) -> Result<Vec<RecordBatch>, String> {
+    let conn = parse_source(url, None).unwrap();
+    let mut reader = new_record_batch_iter(&conn, None, &queries(sql), 2, Some(pre))
+        .map_err(|e| e.to_string())?;
+    reader.prepare();
+    std::iter::from_fn(|| reader.next_batch())
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Column types, and all rows in order of their text.
+type Rows = (Vec<String>, Vec<Vec<String>>);
+
+/// Read the queries as a table and as a stream, which must agree.
+fn read<Q: AsRef<str>>(url: &str, sql: &[Q]) -> Result<Rows, String> {
+    read_after(url, sql, &[])
+}
+
+fn read_after<Q: AsRef<str>>(url: &str, sql: &[Q], pre: &[String]) -> Result<Rows, String> {
+    let [table, stream] = [table(url, sql, pre), stream(url, sql, pre)].map(|batches| {
+        batches.map(|batches| {
+            let types = batches[0]
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.data_type().to_string())
+                .collect();
+            let mut rows: Vec<Vec<String>> = batches
+                .iter()
+                .flat_map(|b| {
+                    (0..b.num_rows()).map(|row| {
+                        b.columns()
+                            .iter()
+                            .map(|c| match c.is_null(row) {
+                                true => "NULL".into(),
+                                false => array_value_to_string(c, row).unwrap(),
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            rows.sort();
+            (types, rows)
+        })
+    });
+    assert_eq!(table, stream);
+    table
+}
+
+fn values(url: &str, sql: &[&str]) -> Result<Vec<String>, String> {
+    Ok(read(url, sql)?
+        .1
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect())
+}
+
+#[test]
+fn urls_become_escaped_connection_strings() {
+    for (url, expected) in [
+        (
+            "odbc://user%3Bname:pa%3Dss%7Dword@example.com:1234/db%3Bname?driver=My%7DDriver&ApplicationIntent=ReadOnly%3BStrict&server_key=Hostname",
+            "Driver={My}}Driver};Hostname=example.com;Port=1234;Database={db;name};UID={user;name};PWD={pa=ss}}word};ApplicationIntent={ReadOnly;Strict};",
+        ),
+        (
+            "odbc://user:pass@example.com/db?dsn=Warehouse",
+            "DSN=Warehouse;Server=example.com;Database=db;UID=user;PWD=pass;",
+        ),
+        (
+            "odbc://[::1]:5432/db?driver=X",
+            "Driver=X;Server=::1;Port=5432;Database=db;",
+        ),
+        (
+            "odbc:///?odbc_connect=Driver%3D%7BSQLite3%7D%3BDatabase%3D%2Ftmp%2Ftest.db%3B",
+            "Driver={SQLite3};Database=/tmp/test.db;",
+        ),
+        ("DSN=a+b?#%2F;", "DSN=a+b?#%2F;"),
+        (
+            "odbc:////tmp/test.db?driver=SQLite3",
+            "Driver=SQLite3;Database=/tmp/test.db;",
+        ),
+        (
+            "odbc:///?driver=%7BODBC+Driver+18+for+SQL+Server%7D",
+            "Driver={ODBC Driver 18 for SQL Server};",
+        ),
+        (
+            "odbc://tcp%3Ahost%2C1433/db?driver=X",
+            "Driver=X;Server=tcp:host,1433;Database=db;",
+        ),
+    ] {
+        assert_eq!(odbc_conn_string(url).unwrap(), expected);
+    }
+}
+
+#[test]
+fn ambiguous_or_unsafe_connections_are_rejected() {
+    for url in [
+        "odbc://example.com/db",
+        "odbc:///?dsn=test&driver=other",
+        "odbc:///?dsn=",
+        "odbc://example.com/db?driver=X&Driver=Y",
+        "odbc://example.com/db?driver=X&dr%69ver=Y",
+        "odbc://host/?driver=test&Server=other",
+        "odbc://user@host/db?driver=test&uID=other",
+        "odbc://host/db?driver=X&server_key=Host%3Dname",
+        "odbc://host/db?driver=X&server_key=PWD&pwd=x",
+        "odbc://host/db?driver=X&Bad%3BKey=value",
+        "odbc:///?driver=%00",
+        "odbc:///?dsn=one&key=bad%00value",
+        "odbc:///?dsn=%FF",
+        "odbc:///?dsn=one&filedsn=two",
+        "odbc:///?dsn=one&odbc_connect=DSN%3Dtwo",
+        "odbc:///?odbc_connect=Server%3Dexample.com",
+        "postgresql://host/?dsn=one",
+        "DSN=fixture;\0",
+    ] {
+        assert!(odbc_conn_string(url).is_err(), "{url}");
+    }
+}
+
+#[test]
+fn options_are_validated_and_not_sent_to_the_driver() {
+    let url = "odbc://h/db?driver=X&fetch_size=10&max_connections=3&login_timeout_secs=5\
+               &query_timeout_secs=30&type_fallback_to_varchar=true&replace_invalid_text=false\
+               &cxprotocol=binary";
+    assert_eq!(
+        odbc_conn_string(url).unwrap(),
+        "Driver=X;Server=h;Database=db;"
+    );
+    assert!(OdbcSource::new(url, 1).is_ok());
+    for bad in [
+        "fetch_size=0",
+        "fetch_size=65537",
+        "max_connections=0",
+        "query_timeout_secs=-1",
+        "login_timeout_secs=soon",
+        "replace_invalid_text=maybe",
+    ] {
+        assert!(
+            OdbcSource::new(&format!("odbc:///?dsn=X&{bad}"), 1).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn raw_connection_strings_are_routed_unchanged() {
+    let raw = "Driver={SQLite3};Database=a+b?#%2F;";
+    let source = parse_source(raw, None).unwrap();
+    assert!(matches!(source.ty, SourceType::Odbc));
+    assert_eq!(odbc_conn_string(source.conn.as_str()).unwrap(), raw);
+}
+
+#[test]
+fn parameters_need_a_known_sql_dialect() {
+    assert!(bind_params("SELECT ?", &[SqlParam::Int(42)], &SourceType::Odbc).is_err());
+}
+
+#[test]
+fn missing_driver_fails_before_first_batch() {
+    let url = "odbc:///?driver=ConnectorX-Nonexistent-Fixture-Driver";
+    assert!(table(url, &["SELECT 1"], &[]).is_err());
+    let conn = parse_source(url, None).unwrap();
+    for sql in [&["SELECT 1"][..], &[]] {
+        assert!(new_record_batch_iter(&conn, None, &queries(sql), 1, None).is_err());
+    }
+}
+
+#[test]
+fn rows_types_and_nulls() {
+    let url = fixture!();
+    let (types, rows) = read(
+        &url,
+        &[
+            "select id, amount, created_at, event_time, payload, wide_text, nullable_text \
+           from cx_odbc_edge",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        types,
+        [
+            "Int64",
+            "Decimal128(18, 4)",
+            "Timestamp(µs)",
+            "Time64(µs)",
+            "LargeBinary",
+            "Utf8",
+            "Utf8"
+        ]
+    );
+    assert_eq!(
+        rows,
+        [
+            [
+                "1",
+                "123.4567",
+                "2024-01-01T12:34:56.123456",
+                "13:14:15.123456",
+                "000102ff",
+                "Grüße 東京",
+                "NULL"
+            ],
+            [
+                "2",
+                "-9.0001",
+                "2024-01-02T00:00:00.000001",
+                "00:00:01.000001",
+                "68656c6c6f",
+                "plain",
+                "present"
+            ],
+        ]
+    );
+}
+
+#[test]
+fn numbers_keep_every_bit() {
+    let (types, rows) = read(
+        &fixture!(),
+        &[
+            "select 123456789.123456789::float8, 0.1::float4, (-0.1234)::numeric(4,4), \
+           (-0.12345678901234567890123456789012345678)::numeric(38,38), \
+           99999999999999999999999999999999999999::numeric(38,0), \
+           (-9223372036854775808)::int8, (-32768)::int2",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        types,
+        [
+            "Float64",
+            "Float32",
+            "Decimal128(4, 4)",
+            "Decimal128(38, 38)",
+            "Decimal128(38, 0)",
+            "Int64",
+            "Int64"
+        ]
+    );
+    assert_eq!(
+        rows[0],
+        [
+            "123456789.12345679",
+            "0.1",
+            "-0.1234",
+            "-0.12345678901234567890123456789012345678",
+            "99999999999999999999999999999999999999",
+            "-9223372036854775808",
+            "-32768"
+        ]
+    );
+}
+
+#[test]
+fn values_that_do_not_fit_are_errors_that_name_the_column() {
+    let url = fixture!();
+    for sql in [
+        "select 'NaN'::numeric(5,2) as x",
+        "select time '24:00:00' as x",
+        "select 1::numeric(39,0) as x",
+        "select gen_random_uuid() as x",
+    ] {
+        let error = read(&url, &[sql]).unwrap_err();
+        assert!(error.contains("column \"x\""), "{sql}: {error}");
+    }
+    let text = format!("{url}&type_fallback_to_varchar=true");
+    let uuid = "00000000-0000-4000-8000-000000000001";
+    let sql = format!("select '{uuid}'::uuid as x");
+    assert_eq!(values(&text, &[&sql]).unwrap(), [uuid]);
+}
+
+#[test]
+fn an_outer_join_can_return_nulls_for_a_not_null_column() {
+    let sql = "select b.id from cx_odbc_test a left join cx_odbc_test b on b.id = a.id + 1";
+    assert_eq!(values(&fixture!(), &[sql]).unwrap(), ["2", "NULL"]);
+}
+
+#[test]
+fn values_longer_than_any_driver_buffer_are_complete() {
+    // The shift puts surrogate pairs on both sides of every internal buffer boundary.
+    let sql = "select decode(repeat('ab', n * 1048576), 'hex'), \
+               repeat('x', n) || repeat('\u{1F600}', 100000), \
+               case when n = 1 then repeat('y', 9000)::text end \
+               from (values (1), (2)) t(n) order by n";
+    for batches in [
+        table(&fixture!(), &[sql], &[]),
+        stream(&fixture!(), &[sql], &[]),
+    ] {
+        let batch = &batches.unwrap()[0];
+        assert_eq!(batch.num_rows(), 2);
+        for n in 1..=2 {
+            let payload = batch.column(0).as_binary::<i64>().value(n - 1);
+            assert!(payload == vec![0xab; n * 1048576]);
+            let emoji = batch.column(1).as_string::<i32>().value(n - 1);
+            assert!(emoji == "x".repeat(n) + &"\u{1F600}".repeat(100_000));
+        }
+        let text = batch.column(2).as_string::<i32>();
+        assert!(text.value(0) == "y".repeat(9000) && batch.column(2).is_null(1));
+    }
+}
+
+#[test]
+fn single_row_fetches_do_not_rely_on_the_declared_length() {
+    // psqlODBC declares 255 characters for a varchar without a length.
+    let url = fixture!();
+    let pre = [
+        "create temp table cx_unsized (x varchar)".to_string(),
+        "insert into cx_unsized values (repeat('x', 3000))".to_string(),
+    ];
+    let sql = ["select x from cx_unsized"];
+    let error = read_after(&url, &sql, &pre).unwrap_err();
+    assert!(
+        error.contains("\"x\"") && error.contains("fetch_size=1"),
+        "{error}"
+    );
+    let (_, rows) = read_after(&format!("{url}&fetch_size=1"), &sql, &pre).unwrap();
+    assert_eq!(rows, [["x".repeat(3000)]]);
+}
+
+#[test]
+fn bulk_and_single_value_reads_agree() {
+    let url = fixture!();
+    // A text column, which has no length, makes the second query read value by value.
+    let sql = "select g, g / 3.0::float8, (g / 7.0)::float4, nullif(g % 5, 0), \
+               (g / 100.0)::numeric(12,4), date '1900-01-01' + g, time '00:00' + g * interval '1 ms', \
+               timestamp '1969-12-31' + g * interval '1.000001 h', ('é' || g)::varchar(9)";
+    let from = "from generate_series(1, 2500) g";
+    let (types, bulk) = read(
+        &format!("{url}&fetch_size=1000"),
+        &[format!("{sql} {from}")],
+    )
+    .unwrap();
+    let (mut single_types, mut single) = read(&url, &[format!("{sql}, 'x'::text {from}")]).unwrap();
+    single_types.pop();
+    single.iter_mut().for_each(|row| {
+        row.pop();
+    });
+    assert_eq!(bulk.len(), 2500);
+    assert_eq!((types, bulk), (single_types, single));
+}
+
+#[test]
+fn empty_results_keep_their_column_types() {
+    let batches = table(
+        &fixture!(),
+        &["select amount from cx_odbc_edge where 1 = 0"],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(batches.len(), 1);
+    let amount = batches[0].column(0).as_primitive::<Decimal128Type>();
+    assert_eq!((amount.precision(), amount.scale()), (18, 4));
+    assert!(amount.values().is_empty());
+}
+
+#[test]
+fn partitioning_returns_every_row_once() {
+    let url = fixture!();
+    let conn = parse_source(&url, None).unwrap();
+    for (sql, rows) in [
+        ("select g as id from generate_series(-7, 30) g", 38),
+        ("select id from cx_odbc_test where id > 100", 0),
+    ] {
+        for num in 1..=4 {
+            let part = PartitionQuery::new(sql, "id", None, None, num);
+            let parts = partition(&part, &conn).unwrap();
+            let parts: Vec<_> = parts.iter().map(|q| q.as_str()).collect();
+            let ids = values(&url, &parts).unwrap();
+            assert_eq!(ids.len(), rows, "{sql} in {num}");
+        }
+    }
+    let part = PartitionQuery::new("select 0.5 as id", "id", None, None, 2);
+    assert!(partition(&part, &conn).is_err());
+}
+
+#[test]
+fn partitions_with_other_types_are_errors() {
+    let url = fixture!();
+    for (first, second) in [
+        ("1::int", "1.75::float8"),
+        ("1::int", "2.5::numeric(4,1)"),
+        ("1::int", "'7'::varchar(4)"),
+        ("1.25::numeric(6,2)", "1.5::numeric(6,3)"),
+        ("'2024-01-01'::date", "'2024-01-01 12:30:00'::timestamp"),
+        ("'a'::varchar(4)", "42::int"),
+        ("1", "1, 2"),
+    ] {
+        let error = read(
+            &url,
+            &[format!("select {first}"), format!("select {second}")],
+        );
+        let error = error.expect_err(second);
+        assert!(error.contains("must return the same columns"), "{error}");
+    }
+}
+
+#[test]
+fn partitions_may_differ_in_width_and_nullability() {
+    let url = fixture!();
+    for (first, second, expected) in [
+        ("1::int", "3000000000::bigint", ["1", "3000000000"]),
+        ("1::smallint", "70000::int", ["1", "70000"]),
+        (
+            "'a'::varchar(1)",
+            "'abcdefgh'::varchar(8)",
+            ["a", "abcdefgh"],
+        ),
+        (
+            "id from cx_odbc_test where id = 1",
+            "null::int",
+            ["1", "NULL"],
+        ),
+        (
+            "null::int",
+            "id from cx_odbc_test where id = 1",
+            ["1", "NULL"],
+        ),
+    ] {
+        let sql = [format!("select {first}"), format!("select {second}")];
+        let sql: Vec<_> = sql.iter().map(String::as_str).collect();
+        assert_eq!(values(&url, &sql).unwrap(), expected);
+    }
+}
+
+#[test]
+fn each_query_runs_once() {
+    let url = fixture!();
+    let next = "select nextval('cx_odbc_execution')";
+    let before: i64 = values(&url, &["select last_value from cx_odbc_execution"]).unwrap()[0]
+        .parse()
+        .unwrap();
+    for batches in [
+        table(&url, &[next, next], &[]),
+        stream(&url, &[next, next], &[]),
+    ] {
+        assert_eq!(
+            batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(),
+            2
+        );
+    }
+    let after = values(&url, &["select last_value from cx_odbc_execution"]).unwrap();
+    assert_eq!(after, [(before + 4).to_string()]);
+}
+
+#[test]
+fn pre_execution_queries_run_on_every_connection() {
+    let url = fixture!();
+    let pre = [
+        "create temp table cx_marker (id int)".to_string(),
+        "insert into cx_marker values (7)".to_string(),
+    ];
+    let sql = "select id from cx_marker";
+    let (_, rows) = read_after(&url, &[sql, sql], &pre).unwrap();
+    assert_eq!(rows, [["7"], ["7"]]);
+    let error = read_after(&url, &[sql], &["select nope".to_string()]).unwrap_err();
+    assert!(error.contains("pre_execution_query[0]"), "{error}");
+}
+
+#[test]
+fn partitions_count_their_rows() {
+    // The first partition already holds the only connection.
+    let mut source = OdbcSource::new(&format!("{}&max_connections=1", fixture!()), 1).unwrap();
+    source.set_queries(&queries(&["select id from cx_odbc_test"]));
+    source.fetch_metadata().unwrap();
+    let mut partitions = source.partition().unwrap();
+    partitions[0].result_rows().unwrap();
+    assert_eq!(partitions[0].nrows(), 2);
+}
+
+#[test]
+fn metadata_can_be_fetched_again() {
+    // The first cursor must not keep the only connection.
+    let mut source = OdbcSource::new(&format!("{}&max_connections=1", fixture!()), 1).unwrap();
+    source.set_queries(&queries(&["select id from cx_odbc_test"]));
+    source.fetch_metadata().unwrap();
+    source.fetch_metadata().unwrap();
+    assert_eq!(source.names(), ["id"]);
+}
+
+#[test]
+fn a_failed_partition_ends_the_stream_early() {
+    let conn = parse_source(&fixture!(), None).unwrap();
+    let sql = [
+        "select g from generate_series(1, 2000000) g",
+        "select id from missing_fixture",
+    ];
+    let mut reader = new_record_batch_iter(&conn, None, &queries(&sql), 100, None).unwrap();
+    reader.prepare();
+    let mut batches = 0;
+    let error = loop {
+        match reader
+            .next_batch()
+            .expect("the failure must not look like the end")
+        {
+            Ok(_) => batches += 1,
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert!(error.contains("SQLSTATE 42P01"), "{error}");
+    // A single worker only starts the second partition when the first is done.
+    let workers = connectorx::thread_pool::install(rayon::current_num_threads);
+    assert!(
+        workers == 1 || batches < 20_000,
+        "read all {batches} batches before the error"
+    );
+    assert!(reader.next_batch().is_none());
+}
+
+#[test]
+fn a_lost_connection_is_an_error() {
+    // The driver can then not close its handles either, which must not hide the error.
+    let url = format!("{}&UseDeclareFetch=1&Fetch=100&fetch_size=100", fixture!());
+    let sql = "select g, case when g = 3000 then pg_terminate_backend(pg_backend_pid()) end \
+               from generate_series(1, 5000) g";
+    // The code depends on whether the driver sees the message or the closed connection first.
+    for result in [table(&url, &[sql], &[]), stream(&url, &[sql], &[])] {
+        let error = result.unwrap_err();
+        assert!(error.contains("SQLSTATE"), "{error}");
+    }
+}
+
+#[test]
+fn queries_time_out() {
+    let url = format!("{}&query_timeout_secs=1", fixture!());
+    let start = Instant::now();
+    assert!(table(&url, &["select 1 from pg_sleep(8)"], &[]).is_err());
+    assert!((0.7..5.0).contains(&start.elapsed().as_secs_f64()));
+    assert_eq!(values(&url, &["select 1"]).unwrap(), ["1"]);
+}
+
+#[test]
+fn connections_are_limited_and_closed() {
+    let url = fixture!();
+    let name = "cx_odbc_limit";
+    // Counts on this thread: an open stream can occupy the whole thread pool.
+    let sessions = || {
+        let sql = format!("select pid from pg_stat_activity where application_name = '{name}'");
+        let mut source = OdbcSource::new(&url, 1).unwrap();
+        source.set_origin_query(Some(sql));
+        source.result_rows().unwrap().unwrap()
+    };
+    let named = |options: &str| {
+        let pre = vec![format!("set application_name = '{name}'")];
+        (parse_source(&format!("{url}{options}"), None).unwrap(), pre)
+    };
+    let long = "select g from generate_series(1, 200000) g";
+
+    let (conn, pre) = named("&max_connections=1");
+    let mut limited =
+        new_record_batch_iter(&conn, None, &queries(&[long; 3]), 10, Some(&pre)).unwrap();
+    limited.prepare();
+    limited.next_batch().unwrap().unwrap();
+    assert_eq!(sessions(), 1);
+    drop(limited);
+
+    let (conn, pre) = named("");
+    let unread = new_record_batch_iter(&conn, None, &queries(&[long]), 10, Some(&pre)).unwrap();
+    drop(unread);
+    let failing = queries(&["select 1", "select 1 / 0"]);
+    assert!(get_arrow(&conn, None, &failing, Some(&pre)).is_err());
+
+    let start = Instant::now();
+    while sessions() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "a session was left open"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn errors_do_not_repeat_secrets_or_values() {
+    let url = fixture!();
+    let secret = "sentinel_5f1c";
+    for (url, sql) in [
+        (
+            url.replace("postgres:", &format!("{secret}:{secret}")),
+            "select 1".to_string(),
+        ),
+        (url.clone(), format!("select '{secret}'::int")),
+        (url.clone(), format!("select {secret}")),
+        (url.clone(), format!("select '{secret}'::numeric(5,2)")),
+    ] {
+        let error = read(&url, &[&sql]).unwrap_err();
+        assert!(
+            error.contains("SQLSTATE") && !error.contains(secret),
+            "{error}"
+        );
+    }
+}

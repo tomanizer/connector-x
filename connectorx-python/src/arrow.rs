@@ -110,16 +110,21 @@ pub fn get_arrow_rb_iter<'py>(
     batch_size: usize,
     options: &SourceOptions,
 ) -> Bound<'py, PyAny> {
-    let mut arrow_iter: Box<dyn RecordBatchIterator> = new_record_batch_iter_with_options(
-        source_conn,
-        origin_query,
-        queries,
-        batch_size,
-        pre_execution_queries,
-        options,
+    // Without the GIL: a source may run the whole first query to learn its schema.
+    let arrow_iter = py.detach(
+        || -> Result<Box<dyn RecordBatchIterator>, ConnectorXPythonError> {
+            let mut arrow_iter = new_record_batch_iter_with_options(
+                source_conn,
+                origin_query,
+                queries,
+                batch_size,
+                pre_execution_queries,
+                options,
+            )?;
+            arrow_iter.prepare();
+            Ok(arrow_iter)
+        },
     )?;
-
-    arrow_iter.prepare();
     // SAFETY: only adds the `Sync` auto trait (`RecordBatchIterator: Send` already),
     // so layout and vtable are unchanged. The `Sync` claim is false in general (e.g.
     // `ArrowDestination` holds an mpsc `Receiver`); it relies on the only `&self`
