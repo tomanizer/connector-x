@@ -227,11 +227,12 @@ def test_read_sql_without_a_connection_is_not_odbc(monkeypatch) -> None:
         cx.read_sql(None, "SELECT 1")
 
 
-def test_odbc_pandas_needs_pyarrow_before_running_the_query(monkeypatch) -> None:
+@pytest.mark.parametrize("kind", ["pandas", "arrow", "arrow_stream"])
+def test_odbc_needs_pyarrow_before_running_the_query(monkeypatch, kind) -> None:
     monkeypatch.setitem(sys.modules, "pyarrow", None)
     monkeypatch.setattr(cx, "_read_sql", lambda *args, **kwargs: pytest.fail("ran"))
     with pytest.raises(ModuleNotFoundError, match="pyarrow"):
-        cx.read_sql("odbc:///?dsn=fixture", "select 1")
+        cx.read_sql("odbc:///?dsn=fixture", "select 1", return_type=kind)
 
 
 @pytest.mark.parametrize("dtype", ["int64", "uint64"])

@@ -73,7 +73,8 @@ pub fn read_sql<'py>(
             let origin_query = Some(part.query.clone());
             let part = PartitionQuery::try_from(part)?;
             let part = part.with_pre_execution_queries(pre_execution_queries.as_deref());
-            let queries = partition_with_options(&part, &source_conn, options)
+            let queries = py
+                .detach(|| partition_with_options(&part, &source_conn, options))
                 .map_err(ConnectorXPythonError::from)?;
             (queries, origin_query)
         }

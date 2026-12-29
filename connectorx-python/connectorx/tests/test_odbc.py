@@ -146,13 +146,20 @@ def test_stream_fails_after_the_batches_before_the_error(kind, broken):
             reader.read_next_batch()
 
 
-@pytest.mark.parametrize("kind", ["arrow", "arrow_stream", "arrow_c_stream"])
-def test_other_threads_run_while_the_query_starts(kind):
+@pytest.mark.parametrize(
+    "kind",
+    ["arrow", "arrow_stream", "arrow_c_stream", "partition_sql", "read_bounds", "next_batch"],
+)
+def test_other_threads_run_during_driver_io(kind):
     import threading
     import time
 
     done = threading.Event()
     ticks = []
+    slow = "select 1 as id from pg_sleep(1)"
+    if kind == "next_batch":
+        # Backpressure keeps the connection busy until we start consuming.
+        reader = read_stream("arrow_stream", ["select generate_series(1, 10) as id", slow])
 
     def tick():
         while not done.wait(0.02):
@@ -161,7 +168,22 @@ def test_other_threads_run_while_the_query_starts(kind):
     thread = threading.Thread(target=tick)
     thread.start()
     try:
-        cx.read_sql(url(), "select 1 as id from pg_sleep(1)", return_type=kind)
+        if kind == "partition_sql":
+            assert len(cx.partition_sql(url(), slow, "id", 2)) == 2
+        elif kind == "read_bounds":
+            # Fail at range discovery so no later fetch can mask a blocked thread.
+            with pytest.raises(RuntimeError, match="partition bound"):
+                cx.read_sql(
+                    url(),
+                    "select 0.5 as id from pg_sleep(1)",
+                    partition_on="id",
+                    partition_num=2,
+                    return_type="arrow",
+                )
+        elif kind == "next_batch":
+            assert reader.read_all().num_rows == 11
+        else:
+            cx.read_sql(url(), slow, return_type=kind)
     finally:
         done.set()
         thread.join()

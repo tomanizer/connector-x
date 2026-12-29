@@ -64,7 +64,9 @@ impl PyRecordBatchIterator {
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
     ) -> PyResult<Option<Py<PyRecordBatch>>> {
-        match slf.0.next_batch() {
+        // Waiting for a producer can include a whole driver call on the next partition.
+        let iter = slf.0.as_mut();
+        match py.detach(|| iter.next_batch()) {
             Some(Ok(rb)) => {
                 let wrapped = PyRecordBatch(Some(rb));
                 let py_obj = Py::new(py, wrapped)?;

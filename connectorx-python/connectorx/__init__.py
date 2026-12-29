@@ -609,6 +609,7 @@ def read_sql(
                     # previous polars api (< 0.8.*) was pl.DataFrame.from_arrow
                     df = pl.DataFrame.from_arrow(df)
     elif return_type in {"arrow_stream"}:
+        try_import_module("pyarrow")
         batch_size = int(kwargs.get("batch_size", 10000))
         result = _read_sql(
             conn,
