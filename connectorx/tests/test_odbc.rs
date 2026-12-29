@@ -414,20 +414,52 @@ fn empty_results_keep_their_column_types() {
 fn partitioning_returns_every_row_once() {
     let url = fixture!();
     let conn = parse_source(&url, None).unwrap();
-    for (sql, rows) in [
-        ("select g as id from generate_series(-7, 30) g", 38),
-        ("select id from cx_odbc_test where id > 100", 0),
+    for (sql, expected) in [
+        (
+            "select g as id from generate_series(-7, 30) g",
+            (-7..=30).collect(),
+        ),
+        ("select id from cx_odbc_test where id > 100", vec![]),
+        (
+            "with q(id) as (values (-1), (-1), (0), (1), (null)) \
+             select /* hint */ id from q; -- trailing comment",
+            vec![-1, -1, 0, 1],
+        ),
     ] {
         for num in 1..=4 {
             let part = PartitionQuery::new(sql, "id", None, None, num);
             let parts = partition(&part, &conn).unwrap();
             let parts: Vec<_> = parts.iter().map(|q| q.as_str()).collect();
-            let ids = values(&url, &parts).unwrap();
-            assert_eq!(ids.len(), rows, "{sql} in {num}");
+            let mut ids: Vec<i64> = values(&url, &parts)
+                .unwrap()
+                .iter()
+                .map(|id| id.parse().unwrap())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{sql} in {num}");
         }
     }
     let part = PartitionQuery::new("select 0.5 as id", "id", None, None, 2);
     assert!(partition(&part, &conn).is_err());
+}
+
+#[test]
+fn explicit_partition_edges_need_no_database() {
+    let conn = parse_source("odbc:///?dsn=fixture", None).unwrap();
+    let parts = |min, max| {
+        let part = PartitionQuery::new("select id from t", "id", Some(min), Some(max), 2);
+        partition(&part, &conn)
+    };
+    let sql = parts(i64::MIN, i64::MIN + 3).unwrap();
+    assert!(sql[0].as_str().ends_with(
+        "WHERE -9223372036854775808 <= CXTMPTAB_PART.id AND CXTMPTAB_PART.id < -9223372036854775806"
+    ));
+    assert!(sql[1].as_str().ends_with(
+        "WHERE -9223372036854775806 <= CXTMPTAB_PART.id AND CXTMPTAB_PART.id < -9223372036854775804"
+    ));
+    assert!(parts(1, 0).is_err());
+    assert!(parts(i64::MIN, 0).is_err());
+    assert!(parts(i64::MAX - 1, i64::MAX).is_err());
 }
 
 #[test]

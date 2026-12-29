@@ -152,7 +152,7 @@ impl PartitionQuery {
         self
     }
 
-    /// Queries to run before the partition range lookup. Only MySQL and Postgres use them.
+    /// Queries to run before the partition range lookup on sources that support them.
     pub fn with_pre_execution_queries(mut self, pre_execution_queries: Option<&[String]>) -> Self {
         self.pre_execution_queries = pre_execution_queries.map(|s| s.to_vec());
         self
@@ -408,7 +408,7 @@ pub fn get_col_range(source_conn: &SourceConn, query: &str, col: &str) -> OutRes
     col_range(source_conn, query, col, None, &SourceOptions::default())
 }
 
-/// Like `get_col_range`, but runs `pre_execution_queries` first (MySQL, Postgres, Oracle and MsSQL only).
+/// Like `get_col_range`, but runs `pre_execution_queries` first on MySQL, Postgres, Oracle, MsSQL and ODBC.
 pub fn get_col_range_with_pre_queries(
     source_conn: &SourceConn,
     query: &str,

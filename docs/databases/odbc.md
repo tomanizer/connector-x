@@ -75,10 +75,16 @@ driver names, paths and attributes.
 
 ## Partitioning
 
-Pass a list of queries, or `partition_on` with an integer column. ConnectorX then wraps the query
-in a derived table to find the range and to select each partition. It rejects queries that it
-cannot wrap safely, such as those with several statements, `TOP`, `FOR UPDATE` or a CTE that
-writes. Pass a list of queries instead. SQL Server does not allow `ORDER BY` in a derived table.
+Pass a list of queries, or use `partition_on` with an integer column. Automatic partitioning
+excludes rows where that column is NULL. Use a simple unquoted column name or alias.
+ConnectorX wraps the query in a derived table to find the range and to select each partition.
+The range lookup and reads use separate connections, so choose a stable result set.
+
+ConnectorX rejects queries it cannot wrap safely, including multiple statements, `TOP`,
+`FOR UPDATE`, a CTE that writes, or [executable comments](https://mariadb.com/docs/server/reference/sql-statements/comment-syntax).
+Put a space after `--` to distinguish comments from arithmetic. SQL Server does not allow
+`ORDER BY` in a derived table. For queries that cannot be wrapped, pass the SQL for each
+partition as a list.
 
 ConnectorX matches the columns of the partitions by position. All must return the same types;
 ConnectorX raises an error rather than convert between them. `pre_execution_query` runs on every

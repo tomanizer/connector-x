@@ -25,6 +25,11 @@ fn words(sql: &str) -> Result<(Vec<(usize, &str)>, usize)> {
         match c {
             c if c.is_ascii_whitespace() => continue,
             b'-' if b.get(i) == Some(&b'-') => {
+                // MySQL and MariaDB can read `1--1` as arithmetic. Skipping
+                // to the newline could conceal the start of another statement.
+                if b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()) {
+                    return Err(unsupported());
+                }
                 while i < b.len() && !matches!(b[i], b'\r' | b'\n') {
                     i += 1;
                 }
@@ -33,7 +38,9 @@ fn words(sql: &str) -> Result<(Vec<(usize, &str)>, usize)> {
             b'/' if b.get(i) == Some(&b'*') => {
                 i += 1;
                 let end = sql[i..].find("*/").ok_or_else(unsupported)?;
-                if sql[i..i + end].contains("/*") || b.get(i) == Some(&b'!') {
+                let comment = &sql[i..i + end];
+                // MySQL and MariaDB executable comments can contain SQL.
+                if comment.contains("/*") || comment.starts_with('!') || comment.starts_with("M!") {
                     return Err(unsupported());
                 }
                 i += end + 2;
@@ -258,6 +265,25 @@ mod tests {
             assert!(count_query(&CXQuery::naked(bad)).is_err(), "{bad}");
         }
         assert!(single_col_partition_query("select 1", "id) or 1=1 --", Some(0), Some(1)).is_err());
+    }
+
+    #[test]
+    fn only_wrap_unambiguous_comments() {
+        for sql in [
+            "select id from t /*! FOR UPDATE */",
+            "select id from t /*M!100000 FOR UPDATE */",
+            "select id from t; /*M! SELECT 2 */",
+            "select 1--1 as id; select 2",
+        ] {
+            assert!(count_query(&CXQuery::naked(sql)).is_err(), "{sql}");
+            assert!(get_partition_range_query(sql, "id").is_err(), "{sql}");
+            assert!(
+                single_col_partition_query(sql, "id", Some(1), None).is_err(),
+                "{sql}"
+            );
+        }
+        let sql = "select '/*M! text */' as x, id from t -- ordinary comment";
+        assert!(get_partition_range_query(sql, "id").unwrap().contains(sql));
     }
 
     #[test]
