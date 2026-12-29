@@ -694,6 +694,36 @@ fn check_odbc_protocol(source_conn: &SourceConn) {
     }
 }
 
+/// Close the connection gate before dropping the batch receiver. A producer can be
+/// blocked sending its final batch even after it has read its cursor to completion.
+#[cfg(feature = "src_odbc")]
+struct OdbcStream {
+    inner: ArrowBatchIter<OdbcSource, OdbcArrowStreamTransport>,
+    limit: Arc<crate::sources::odbc::OdbcLimit>,
+}
+
+#[cfg(feature = "src_odbc")]
+impl Drop for OdbcStream {
+    fn drop(&mut self) {
+        self.limit.cancel("ODBC stream closed");
+    }
+}
+
+#[cfg(feature = "src_odbc")]
+impl RecordBatchIterator for OdbcStream {
+    fn get_schema(&self) -> (arrow::record_batch::RecordBatch, &[String]) {
+        self.inner.get_schema()
+    }
+
+    fn prepare(&mut self) {
+        self.inner.prepare();
+    }
+
+    fn next_batch(&mut self) -> Option<crate::errors::OutResult<arrow::record_batch::RecordBatch>> {
+        self.inner.next()
+    }
+}
+
 /// [`new_record_batch_iter`] for ODBC.
 #[cfg(feature = "src_odbc")]
 #[throws(ConnectorXOutError)]
@@ -705,16 +735,26 @@ fn odbc_record_batch_iter(
     pre_execution_queries: Option<&[String]>,
 ) -> Box<dyn RecordBatchIterator> {
     check_odbc_protocol(source_conn)?;
-    let destination = ArrowStreamDestination::new_with_batch_size(batch_size);
     let mut source = OdbcSource::new(source_conn.conn.as_str(), queries.len())?;
     source.set_pre_execution_queries(pre_execution_queries);
+    let mut destination = ArrowStreamDestination::new_with_batch_size(batch_size);
+    let limit = source.stream_limit();
+    if let Some(limit) = &limit {
+        destination = destination.with_max_buffered_batches(limit.max.min(queries.len()));
+    }
     let batch_iter = ArrowBatchIter::<_, OdbcArrowStreamTransport>::new(
         source,
         destination,
         origin_query,
         queries,
     )?;
-    let iter: Box<dyn RecordBatchIterator> = Box::new(batch_iter);
+    let iter: Box<dyn RecordBatchIterator> = match limit {
+        Some(limit) => Box::new(OdbcStream {
+            inner: batch_iter,
+            limit,
+        }),
+        None => Box::new(batch_iter),
+    };
     iter
 }
 

@@ -190,14 +190,13 @@ pub(super) struct Connector {
     type_fallback_to_varchar: bool,
     login_timeout_secs: Option<u32>,
     query_timeout_secs: Option<usize>,
-    limit: Option<Arc<Limit>>,
+    pub limit: Option<Arc<Limit>>,
 }
 
-/// Open cursor with its connection, which counts towards `max_connections`.
+/// A cursor and the metadata from that same execution.
 pub(super) struct Opened {
-    // Dropped before the permit, so that the connection is closed when the next one opens.
     pub cursor: Quiet<OdbcCursor>,
-    pub permit: Option<Permit>,
+    pub columns: Vec<Column>,
 }
 
 impl Connector {
@@ -227,18 +226,34 @@ impl Connector {
             query_timeout_secs: number("query_timeout_secs", i32::MAX as usize)?,
             limit: number("max_connections", usize::MAX)?.map(|n| {
                 Arc::new(Limit {
-                    free: Mutex::new(n),
+                    max: n,
+                    used: Mutex::new(Ok(0)),
                     released: Condvar::new(),
                 })
             }),
         })
     }
 
-    /// Open a cursor for the rows of a partition, once `max_connections` allows it.
+    /// Reserve a connection before opening a partition. A failed read wakes every waiter.
+    pub fn acquire(&self) -> Result<Permit, OdbcSourceError> {
+        if let Some(limit) = &self.limit {
+            let used = limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut used = limit
+                .released
+                .wait_while(used, |used| matches!(used, Ok(n) if *n == limit.max))
+                .unwrap_or_else(PoisonError::into_inner);
+            match &mut *used {
+                Ok(count) => *count += 1,
+                Err(reason) => return Err(anyhow!("{reason}").into()),
+            }
+        }
+        Ok(Permit(self.limit.clone()))
+    }
+
     pub fn open(&self, query: &str, pre_execution: &[String]) -> Result<Opened, OdbcSourceError> {
-        let permit = self.limit.as_ref().map(Permit::acquire);
-        let cursor = self.execute(query, pre_execution)?;
-        Ok(Opened { cursor, permit })
+        let mut cursor = self.execute(query, pre_execution)?;
+        let columns = self.describe(&mut cursor)?;
+        Ok(Opened { cursor, columns })
     }
 
     /// Connect, run the pre-execution queries and then `query`.
@@ -272,7 +287,7 @@ impl Connector {
         }
     }
 
-    pub fn describe(&self, cursor: &mut OdbcCursor) -> Result<Vec<Column>, OdbcSourceError> {
+    fn describe(&self, cursor: &mut OdbcCursor) -> Result<Vec<Column>, OdbcSourceError> {
         let mut columns = vec![];
         for i in 1..=cursor.num_result_cols()? as u16 {
             let mut description = ColumnDescription::default();
@@ -317,29 +332,42 @@ impl Connector {
     }
 }
 
-/// Counting semaphore for `max_connections`.
-struct Limit {
-    free: Mutex<usize>,
+/// Counting semaphore for one read. Once it fails, return the original diagnostic
+/// to every waiter so that a racing partition cannot hide the cause of the failure.
+pub(crate) struct Limit {
+    pub max: usize,
+    used: Mutex<Result<usize, String>>,
     released: Condvar,
 }
 
-pub(super) struct Permit(Arc<Limit>);
+impl Limit {
+    pub fn cancel(&self, reason: impl std::fmt::Display) {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.is_ok() {
+            *used = Err(reason.to_string());
+            self.released.notify_all();
+        }
+    }
+}
+
+pub(super) struct Permit(Option<Arc<Limit>>);
 
 impl Permit {
-    fn acquire(limit: &Arc<Limit>) -> Self {
-        let free = limit.free.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut free = limit
-            .released
-            .wait_while(free, |free| *free == 0)
-            .unwrap_or_else(PoisonError::into_inner);
-        *free -= 1;
-        Self(Arc::clone(limit))
+    pub fn cancel(&self, reason: impl std::fmt::Display) {
+        if let Some(limit) = &self.0 {
+            limit.cancel(reason);
+        }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        self.0.released.notify_one();
+        if let Some(limit) = &self.0 {
+            let mut used = limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(count) = &mut *used {
+                *count -= 1;
+                limit.released.notify_one();
+            }
+        }
     }
 }

@@ -92,12 +92,15 @@ to the driver. Use `server_key` if the driver has another name for `Server`. Som
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `max_connections` | one per partition | Connections that this read opens at a time. |
+| `max_connections` | one per partition | Concurrent partition connections. This also limits the number of completed batches queued for a stream. |
 | `fetch_size` | 1024 | Rows per driver fetch, up to 65,536. ConnectorX reduces this to keep each partition's bound row buffers within 64 MiB. |
 | `login_timeout_secs`, `query_timeout_secs` | none | Timeouts to request from the driver. Drivers can ignore them. |
 | `type_fallback_to_varchar` | `false` | Read columns of an unknown type as text. |
 | `replace_invalid_text` | `false` | Replace invalid Unicode with U+FFFD. Otherwise it is an error. |
 
+If a partition fails or you close a stream, queries still waiting for a connection
+stop. Calls already running in a driver may continue until they return or time out.
+A producer can hold a batch while it waits for space in the queue.
 The buffer limit excludes driver-side storage, decoded values and Arrow batches.
 A single large value or row can exceed it.
 If any column is very wide, or is of a `LONG` type or an unknown length, ConnectorX reads the result

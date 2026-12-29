@@ -13,7 +13,7 @@ use connectorx::{
     prelude::*,
     sources::{
         odbc::{odbc_conn_string, OdbcSource},
-        Source, SourcePartition,
+        PartitionParser, Source, SourcePartition,
     },
     sql::CXQuery,
 };
@@ -586,6 +586,37 @@ fn queries_time_out() {
 }
 
 #[test]
+fn a_slow_or_closed_reader_does_not_run_the_whole_query_list() {
+    let url = format!("{}&max_connections=1", fixture!());
+    let next = "select nextval('cx_odbc_ahead') as n";
+    let setup = ["create sequence if not exists cx_odbc_ahead".to_string()];
+    table(&url, &[next], &setup).unwrap();
+    // Read the sequence on this thread, even when the stream occupies the entire pool.
+    let issued = || {
+        let mut source = OdbcSource::new(&url, 1).unwrap();
+        source.set_origin_query(Some(
+            "select generate_series(1, last_value) from cx_odbc_ahead".into(),
+        ));
+        source.result_rows().unwrap().unwrap()
+    };
+    let before = issued();
+    let conn = parse_source(&url, None).unwrap();
+    let mut reader = new_record_batch_iter(&conn, None, &queries(&[next; 12]), 10, None).unwrap();
+    reader.prepare();
+    // One finished batch may wait and one producer may be blocked sending the next.
+    let start = Instant::now();
+    while issued() < before + 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(issued(), before + 2, "read ahead of the connection limit");
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(issued(), before + 2, "executed another query after close");
+}
+
+#[test]
 fn connections_are_limited_and_closed() {
     let url = fixture!();
     let name = "cx_odbc_limit";
@@ -645,4 +676,73 @@ fn errors_do_not_repeat_secrets_or_values() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_failed_fetch_does_not_start_waiting_partitions() {
+    let url = format!("{}&max_connections=1&fetch_size=128", fixture!());
+    // A separate sequence keeps this test independent of each_query_runs_once.
+    // nextval is observable even if the driver rolls the query back.
+    let marker = "select nextval('cx_odbc_waiter')::numeric(18,0) as x";
+    let setup = ["create sequence if not exists cx_odbc_waiter".to_string()];
+    table(&url, &[marker], &setup).unwrap();
+    let last = || values(&url, &["select last_value from cx_odbc_waiter"]).unwrap();
+    let before = last();
+
+    // The metadata cursor holds the only permit. Several good fetches and a
+    // bounded stream give the other worker time to wait before conversion fails.
+    let first = "select (case when g = 1025 then 'NaN'::numeric else g end)::numeric(18,0) as x \
+                 from generate_series(1, 1025) g";
+    let sql = [first, marker];
+    let conn = parse_source(&url, None).unwrap();
+    let mut reader = new_record_batch_iter(&conn, None, &queries(&sql), 1, None).unwrap();
+    reader.prepare();
+    for _ in 0..1024 {
+        assert_eq!(reader.next_batch().unwrap().unwrap().num_rows(), 1);
+    }
+    let error = reader.next_batch().unwrap().unwrap_err().to_string();
+    assert!(error.contains("column \"x\""), "{error}");
+    // The call after the error joins all producers, so the check cannot race them.
+    assert!(reader.next_batch().is_none());
+    assert_eq!(last(), before, "stream executed the waiting query");
+
+    let error = table(&url, &sql, &[]).unwrap_err();
+    assert!(error.contains("column \"x\""), "{error}");
+    assert_eq!(last(), before, "table executed the waiting query");
+}
+
+#[test]
+fn abandoning_a_partial_read_prevents_later_queries() {
+    let url = format!("{}&max_connections=1&fetch_size=1", fixture!());
+    let mut source = OdbcSource::new(&url, 2).unwrap();
+    source.set_queries(&queries(&[
+        "select 1 as x union all select 2",
+        "select 3 as x",
+    ]));
+    source.fetch_metadata().unwrap();
+    let mut partitions = source.partition().unwrap();
+    let mut first = partitions[0].parser().unwrap();
+    assert_eq!(first.fetch_next().unwrap(), (1, false));
+    drop(first);
+    assert!(partitions[1].parser().is_err());
+}
+
+#[test]
+fn a_failed_open_preserves_the_driver_error_for_waiters() {
+    let url = format!("{}&max_connections=1", fixture!());
+    let mut source = OdbcSource::new(&url, 3).unwrap();
+    source.set_queries(&queries(&[
+        "select 1 as x where false",
+        "select x from missing_fixture",
+        "select 3 as x",
+    ]));
+    source.fetch_metadata().unwrap();
+    let mut partitions = source.partition().unwrap();
+    assert_eq!(
+        partitions[0].parser().unwrap().fetch_next().unwrap(),
+        (0, true)
+    );
+    let original = partitions[1].parser().err().unwrap().to_string();
+    assert!(original.contains("SQLSTATE 42P01"), "{original}");
+    assert_eq!(partitions[2].parser().err().unwrap().to_string(), original);
 }

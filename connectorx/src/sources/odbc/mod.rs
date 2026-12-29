@@ -7,6 +7,8 @@ mod rowset;
 mod typesystem;
 
 pub use self::connection::odbc_conn_string;
+#[cfg(feature = "dst_arrow")]
+pub(crate) use self::connection::Limit as OdbcLimit;
 pub use self::errors::OdbcSourceError;
 pub use self::typesystem::OdbcTypeSystem;
 
@@ -47,10 +49,15 @@ pub struct OdbcSource {
     decimals: Vec<Option<DecimalParams>>,
     /// The cursor that supplied the schema also supplies the rows of the first partition, so that
     /// every query runs only once.
-    first: Option<(Opened, Vec<Column>)>,
+    first: Option<(Opened, Permit)>,
 }
 
 impl OdbcSource {
+    #[cfg(feature = "dst_arrow")]
+    pub(crate) fn stream_limit(&self) -> Option<Arc<OdbcLimit>> {
+        self.connector.limit.clone()
+    }
+
     /// Create a source from an `odbc://` URL or a driver-manager connection string.
     ///
     /// `_nconn` is unused: each partition opens its own connection, and the `max_connections`
@@ -103,14 +110,15 @@ impl Source for OdbcSource {
             .ok_or_else(|| anyhow!("ODBC needs at least one query"))?;
         // An earlier cursor may hold the only connection that `max_connections` allows.
         self.first = None;
-        let mut opened = self
+        let permit = self.connector.acquire()?;
+        let opened = self
             .connector
             .open(query.as_str(), &self.pre_execution_queries)?;
-        let columns = self.connector.describe(&mut opened.cursor)?;
+        let columns = &opened.columns;
         self.names = columns.iter().map(|c| c.name.clone()).collect();
         self.schema = columns.iter().map(|c| c.ty).collect();
         self.decimals = columns.iter().map(|c| c.decimal).collect();
-        self.first = Some((opened, columns));
+        self.first = Some((opened, permit));
     }
 
     #[throws(OdbcSourceError)]
@@ -184,7 +192,7 @@ pub struct OdbcSourcePartition {
     query: CXQuery<String>,
     /// Column types of the first query, with the precision and scale of decimals.
     types: Vec<(OdbcTypeSystem, Option<DecimalParams>)>,
-    opened: Option<(Opened, Vec<Column>)>,
+    opened: Option<(Opened, Permit)>,
     nrows: usize,
 }
 
@@ -200,15 +208,42 @@ impl SourcePartition for OdbcSourcePartition {
 
     #[throws(OdbcSourceError)]
     fn parser(&mut self) -> OdbcSourceParser {
-        let (opened, columns) = match self.opened.take() {
+        let (first, permit) = match self.opened.take() {
+            Some((opened, permit)) => (Some(opened), permit),
+            None => (None, self.connector.acquire()?),
+        };
+        // Keep the permit until every fallible setup step has reported its outcome.
+        let (rows, columns) = self.start(first).inspect_err(|e| permit.cancel(e))?;
+        OdbcSourceParser {
+            rows: Quiet::new(rows),
+            permit,
+            cells: columns.iter().map(|c| Cells::new(c.ty)).collect(),
+            columns,
+            row: 0,
+            col: 0,
+            last_row: None,
+            fetch_size: self.connector.fetch_size,
+            lossy: self.connector.replace_invalid_text,
+        }
+    }
+
+    fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    fn ncols(&self) -> usize {
+        self.types.len()
+    }
+}
+
+impl OdbcSourcePartition {
+    #[throws(OdbcSourceError)]
+    fn start(&self, first: Option<Opened>) -> (Rows, Vec<Column>) {
+        let Opened { cursor, columns } = match first {
             Some(opened) => opened,
-            None => {
-                let mut opened = self
-                    .connector
-                    .open(self.query.as_str(), &self.pre_execution_queries)?;
-                let columns = self.connector.describe(&mut opened.cursor)?;
-                (opened, columns)
-            }
+            None => self
+                .connector
+                .open(self.query.as_str(), &self.pre_execution_queries)?,
         };
         // The destination has the types of the first query. Reading others into them could change
         // values, for example by cutting off a fraction.
@@ -220,15 +255,8 @@ impl SourcePartition for OdbcSourcePartition {
                 found: names(&types),
             });
         }
-        OdbcSourceParser::new(opened, columns, &self.connector)?
-    }
-
-    fn nrows(&self) -> usize {
-        self.nrows
-    }
-
-    fn ncols(&self) -> usize {
-        self.types.len()
+        let rows = Rows::new(cursor, &columns, self.connector.fetch_size)?;
+        (rows, columns)
     }
 }
 
@@ -252,59 +280,45 @@ enum Rows {
 pub struct OdbcSourceParser {
     rows: Quiet<Rows>,
     // Declared after `rows`, so that the connection is closed first.
-    _permit: Option<Permit>,
+    permit: Permit,
     columns: Vec<Column>,
     cells: Vec<Cells>,
     row: usize,
     col: usize,
+    /// Number of rows in the final fetch, once the driver has reported EOF.
+    last_row: Option<usize>,
     fetch_size: usize,
     lossy: bool,
 }
 
-impl OdbcSourceParser {
+impl Rows {
     #[throws(OdbcSourceError)]
-    fn new(opened: Opened, columns: Vec<Column>, connector: &Connector) -> Self {
+    fn new(cursor: Quiet<OdbcCursor>, columns: &[Column], fetch_size: usize) -> Self {
         // RowSet also binds one SQLUSMALLINT row status per row.
         let row_bytes = columns.iter().fold(std::mem::size_of::<u16>(), |sum, c| {
             sum.saturating_add(c.row_bytes())
         });
-        let rows = if connector.fetch_size == 1
+        if fetch_size == 1
             // Fetching rows in bulk does not pay off for fewer rows than this.
             || row_bytes > MAX_FETCH_BYTES / 64
             || columns.iter().any(|c| c.unbounded)
         {
-            Rows::Single(opened.cursor.into_inner())
+            Rows::Single(cursor.into_inner())
         } else {
-            let capacity = connector.fetch_size.min(MAX_FETCH_BYTES / row_bytes);
+            let capacity = fetch_size.min(MAX_FETCH_BYTES / row_bytes);
             let buffer =
                 ColumnarAnyBuffer::try_from_descs(capacity, columns.iter().map(|c| c.desc))?;
-            Rows::Block(
-                opened
-                    .cursor
-                    .into_inner()
-                    .bind_buffer(RowSet::new(buffer))?,
-            )
-        };
-        Self {
-            rows: Quiet::new(rows),
-            _permit: opened.permit,
-            cells: columns.iter().map(|c| Cells::new(c.ty)).collect(),
-            columns,
-            row: 0,
-            col: 0,
-            fetch_size: connector.fetch_size,
-            lossy: connector.replace_invalid_text,
+            Rows::Block(cursor.into_inner().bind_buffer(RowSet::new(buffer))?)
         }
     }
+}
 
-    fn next_position(&mut self) -> (usize, usize) {
-        let position = (self.row, self.col);
-        self.col += 1;
-        if self.col == self.columns.len() {
-            self.col = 0;
-            self.row += 1;
+impl Drop for OdbcSourceParser {
+    fn drop(&mut self) {
+        if self.last_row != Some(self.row) {
+            self.permit
+                .cancel("ODBC read stopped before the partition finished");
         }
-        position
     }
 }
 
@@ -314,6 +328,24 @@ impl PartitionParser<'_> for OdbcSourceParser {
 
     #[throws(OdbcSourceError)]
     fn fetch_next(&mut self) -> (usize, bool) {
+        let (rows, last) = self.fetch().inspect_err(|e| self.permit.cancel(e))?;
+        self.last_row = last.then_some(rows);
+        (rows, last)
+    }
+}
+
+impl OdbcSourceParser {
+    fn next_position(&mut self) -> (usize, usize) {
+        let position = (self.row, self.col);
+        self.col += 1;
+        if self.col == self.columns.len() {
+            self.col = 0;
+            self.row += 1;
+        }
+        position
+    }
+    #[throws(OdbcSourceError)]
+    fn fetch(&mut self) -> (usize, bool) {
         self.row = 0;
         self.col = 0;
         self.cells.iter_mut().for_each(Cells::clear);
