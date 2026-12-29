@@ -75,7 +75,12 @@ impl Column {
         let nullable = true;
         let mut unbounded = false;
         let mut decimal = None;
-        let mut length = |length: Option<usize>, long: bool| {
+        // SQLULEN can contain a sentinel as large as usize::MAX. The driver's character
+        // count needs up to four UTF-8 bytes or two UTF-16 code units per character.
+        let mut length = |units: usize, long: bool| {
+            let length = data_type
+                .column_size()
+                .and_then(|n| n.get().checked_mul(units));
             unbounded = long || length.is_none();
             length.unwrap_or(0)
         };
@@ -128,29 +133,29 @@ impl Column {
                 // The narrow encoding on Windows is the ANSI code page, not UTF-8.
                 let desc = if cfg!(windows) {
                     BufferDesc::WText {
-                        max_str_len: length(data_type.utf16_len().map(Into::into), long),
+                        max_str_len: length(2, long),
                     }
                 } else {
                     BufferDesc::Text {
-                        max_str_len: length(data_type.utf8_len().map(Into::into), long),
+                        max_str_len: length(4, long),
                     }
                 };
                 (Text(nullable), desc)
             }
             DataType::WChar { .. } | DataType::WVarchar { .. } | DataType::WLongVarchar { .. } => {
                 let long = matches!(data_type, DataType::WLongVarchar { .. });
-                let max_str_len = length(data_type.utf16_len().map(Into::into), long);
+                let max_str_len = length(2, long);
                 (Text(nullable), BufferDesc::WText { max_str_len })
             }
             DataType::Binary { .. }
             | DataType::Varbinary { .. }
             | DataType::LongVarbinary { .. } => {
                 let long = matches!(data_type, DataType::LongVarbinary { .. });
-                let max_bytes = length(data_type.column_size().map(Into::into), long);
+                let max_bytes = length(1, long);
                 (Binary(nullable), BufferDesc::Binary { max_bytes })
             }
             DataType::Unknown | DataType::Other { .. } if unknown_as_text => {
-                length(None, true);
+                unbounded = true;
                 (Text(nullable), BufferDesc::WText { max_str_len: 0 })
             }
             DataType::Unknown | DataType::Other { .. } => anyhow::bail!(
@@ -235,6 +240,19 @@ mod tests {
                 unbounded,
                 "{data_type:?}"
             );
+        }
+    }
+
+    #[test]
+    fn oversized_driver_widths_use_the_unbound_path() {
+        let length = NonZeroUsize::new(usize::MAX);
+        for data_type in [
+            DataType::Varchar { length },
+            DataType::WVarchar { length },
+            DataType::LongVarchar { length },
+            DataType::WLongVarchar { length },
+        ] {
+            assert!(column(data_type, false).unwrap().unbounded);
         }
     }
 

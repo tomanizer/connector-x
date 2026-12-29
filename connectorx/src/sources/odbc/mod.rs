@@ -264,9 +264,10 @@ pub struct OdbcSourceParser {
 impl OdbcSourceParser {
     #[throws(OdbcSourceError)]
     fn new(opened: Opened, columns: Vec<Column>, connector: &Connector) -> Self {
-        let row_bytes = columns
-            .iter()
-            .fold(0_usize, |sum, c| sum.saturating_add(c.row_bytes()));
+        // RowSet also binds one SQLUSMALLINT row status per row.
+        let row_bytes = columns.iter().fold(std::mem::size_of::<u16>(), |sum, c| {
+            sum.saturating_add(c.row_bytes())
+        });
         let rows = if connector.fetch_size == 1
             // Fetching rows in bulk does not pay off for fewer rows than this.
             || row_bytes > MAX_FETCH_BYTES / 64
@@ -274,7 +275,7 @@ impl OdbcSourceParser {
         {
             Rows::Single(opened.cursor.into_inner())
         } else {
-            let capacity = connector.fetch_size.min(MAX_FETCH_BYTES / row_bytes.max(1));
+            let capacity = connector.fetch_size.min(MAX_FETCH_BYTES / row_bytes);
             let buffer =
                 ColumnarAnyBuffer::try_from_descs(capacity, columns.iter().map(|c| c.desc))?;
             Rows::Block(
@@ -505,7 +506,11 @@ impl Cells {
             (Self::BigInt(v), AnySlice::NullableI64(s)) => v.extend(s.map(|x| x.copied())),
             (Self::Real(v), AnySlice::NullableF32(s)) => v.extend(s.map(|x| x.copied())),
             (Self::Double(v), AnySlice::NullableF64(s)) => v.extend(s.map(|x| x.copied())),
-            (Self::Bit(v), AnySlice::NullableBit(s)) => v.extend(s.map(|x| x.map(|x| x.as_bool()))),
+            (Self::Bit(v), AnySlice::NullableBit(s)) => {
+                for x in s {
+                    v.push(bit(x.copied())?);
+                }
+            }
             (Self::Binary(v), AnySlice::Binary(s)) => {
                 v.extend(s.iter().map(|x| x.map(<[u8]>::to_vec)))
             }
@@ -557,7 +562,7 @@ impl Cells {
             (Self::BigInt(v), _) => v.push(get(row, i)?),
             (Self::Real(v), _) => v.push(get(row, i)?),
             (Self::Double(v), _) => v.push(get(row, i)?),
-            (Self::Bit(v), _) => v.push(get::<Bit>(row, i)?.map(|x| x.as_bool())),
+            (Self::Bit(v), _) => v.push(bit(get(row, i)?).map_err(invalid)?),
             (Self::Date(v), _) => v.push(
                 get::<Date>(row, i)?
                     .map(|x| convert::date(&x).ok_or_else(|| invalid(INVALID_DATE)))
@@ -592,6 +597,41 @@ impl Cells {
     }
 }
 
+// Bit::as_bool panics on any other value.
+fn bit(value: Option<Bit>) -> Result<Option<bool>, &'static str> {
+    match value {
+        None => Ok(None),
+        Some(Bit(0)) => Ok(Some(false)),
+        Some(Bit(1)) => Ok(Some(true)),
+        _ => Err("expected a BIT value of zero or one"),
+    }
+}
+
 const INVALID_TEXT: &str =
     "the text is not valid Unicode. Set replace_invalid_text=true to replace invalid characters";
 const INVALID_DATE: &str = "the value is not a valid date, or is more precise than microseconds";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use odbc_api::{buffers::AnyBuffer, DataType};
+
+    #[test]
+    fn invalid_driver_bits_are_errors() {
+        let column = Column::new("flag".into(), DataType::Bit, false, false).unwrap();
+        let AnyBuffer::NullableBit(mut values) = AnyBuffer::from_desc(4, column.desc) else {
+            panic!("expected a nullable BIT buffer")
+        };
+        for (i, value) in [None, Some(Bit(0)), Some(Bit(1)), Some(Bit(2))]
+            .into_iter()
+            .enumerate()
+        {
+            values.writer_n(4).set_cell(i, value);
+        }
+        let mut cells = Cells::new(column.ty);
+        assert!(cells
+            .extend(AnySlice::NullableBit(values.iter(4)), &column, false)
+            .is_err());
+        assert!(matches!(cells, Cells::Bit(bits) if bits == [None, Some(false), Some(true)]));
+    }
+}

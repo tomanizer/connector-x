@@ -98,16 +98,34 @@ fn url_to_conn_string(url: &Url, pairs: &Pairs) -> anyhow::Result<String> {
     }
 
     let identity = match (get(pairs, "driver"), get(pairs, "dsn")) {
-        (Some(driver), None) if !driver.trim().is_empty() => {
+        (Some(driver), None) => {
             // Already quoted as in a connection string, which would not match any driver.
             let quoted = driver.strip_prefix('{').and_then(|d| d.strip_suffix('}'));
             ("Driver", quoted.unwrap_or(driver))
         }
-        (None, Some(dsn)) if !dsn.trim().is_empty() => ("DSN", dsn),
+        (None, Some(dsn)) => ("DSN", dsn),
         _ => bail!("ODBC URLs require exactly one nonempty driver or dsn"),
     };
+    if identity.1.trim().is_empty() {
+        bail!("ODBC URLs require exactly one nonempty driver or dsn");
+    }
     let server_key = get(pairs, "server_key").unwrap_or("Server");
-    if !is_valid_key(server_key) || is_option(server_key) {
+    if !is_valid_key(server_key)
+        || is_option(server_key)
+        || [
+            "driver",
+            "dsn",
+            "filedsn",
+            "odbc_connect",
+            "uid",
+            "pwd",
+            "database",
+            "port",
+            "server_key",
+        ]
+        .iter()
+        .any(|key| server_key.eq_ignore_ascii_case(key))
+    {
         bail!("invalid ODBC server key");
     }
 

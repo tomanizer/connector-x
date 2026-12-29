@@ -57,7 +57,9 @@ are also valid. Raw strings must start with `Driver=`, `DSN=`, `FileDSN=` or
 `Database=`. In a URL, an absolute database path needs a second slash, as in
 `odbc:////data/x.db?driver=SQLite3`. To combine a raw string with ConnectorX
 options, use a URL with a percent-encoded `odbc_connect` parameter instead of a
-driver or DSN.
+driver or DSN. Use exactly one nonempty driver or DSN. A custom `server_key`
+must name a server attribute such as `Hostname`. It cannot replace the driver,
+DSN, database, port, credentials or a ConnectorX option.
 
 Do not log connection strings. Errors contain only the codes of driver
 messages, as the messages can repeat credentials and values. Use only trusted
@@ -91,11 +93,13 @@ to the driver. Use `server_key` if the driver has another name for `Server`. Som
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `max_connections` | one per partition | Connections that this read opens at a time. |
-| `fetch_size` | 1024 | Rows to fetch from the driver at a time, at most 65,536. ConnectorX fetches fewer if they would need over 64 MiB. |
+| `fetch_size` | 1024 | Rows per driver fetch, up to 65,536. ConnectorX reduces this to keep each partition's bound row buffers within 64 MiB. |
 | `login_timeout_secs`, `query_timeout_secs` | none | Timeouts to request from the driver. Drivers can ignore them. |
 | `type_fallback_to_varchar` | `false` | Read columns of an unknown type as text. |
 | `replace_invalid_text` | `false` | Replace invalid Unicode with U+FFFD. Otherwise it is an error. |
 
+The buffer limit excludes driver-side storage, decoded values and Arrow batches.
+A single large value or row can exceed it.
 If any column is very wide, or is of a `LONG` type or an unknown length, ConnectorX reads the result
 one value at a time. This is slower than fetching rows in bulk. If such a column is short, cast it
 to a type with a length, such as `VARCHAR(100)`. In turn, a value that is longer than the driver
@@ -118,7 +122,9 @@ PostgreSQL driver declares 255 characters for a `varchar` without a length.
 | `TIME` | `Time64(us)` | `object` |
 | `TIMESTAMP` | `Timestamp(us)` | `datetime64` |
 
-A value that does not fit its type exactly is an error, as are decimals of more than 38 digits and
+A missing or deleted row in a fetched block causes an error so that stale buffer
+contents cannot appear in the result. A value that does not fit its type exactly
+is an error, as are decimals of more than 38 digits and
 times more precise than microseconds, such as SQL Server's default `datetime2`. Cast those in the
 query.
 

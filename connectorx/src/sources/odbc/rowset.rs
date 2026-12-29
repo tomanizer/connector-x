@@ -10,7 +10,9 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-/// `SQL_ROW_ERROR`
+// These statuses leave no usable data in the bound buffers.
+const ROW_DELETED: u16 = 1;
+const ROW_NOROW: u16 = 3;
 const ROW_ERROR: u16 = 5;
 
 /// Buffer for the rows of a fetch with the status of each row.
@@ -30,7 +32,9 @@ impl RowSet {
 
     /// Whether the driver failed to read any of the fetched rows.
     pub fn has_failed_row(&self) -> bool {
-        self.statuses[..self.buffer.num_rows()].contains(&ROW_ERROR)
+        self.statuses[..self.buffer.num_rows()]
+            .iter()
+            .any(|&status| matches!(status, ROW_DELETED | ROW_NOROW | ROW_ERROR))
     }
 }
 
@@ -125,6 +129,18 @@ mod tests {
         assert!(!rows.has_failed_row());
         *rows.mut_num_fetch_rows() = 3;
         assert!(rows.has_failed_row());
+    }
+
+    #[test]
+    fn deleted_or_missing_rows_must_not_reuse_previous_values() {
+        let desc = BufferDesc::I64 { nullable: true };
+        let mut rows = RowSet::new(ColumnarAnyBuffer::try_from_descs(1, [desc]).unwrap());
+        *rows.mut_num_fetch_rows() = 1;
+        for status in [1, 3, 5] {
+            // SQL_ROW_DELETED, SQL_ROW_NOROW, SQL_ROW_ERROR
+            rows.statuses[0] = status;
+            assert!(rows.has_failed_row(), "status {status}");
+        }
     }
 
     #[test]

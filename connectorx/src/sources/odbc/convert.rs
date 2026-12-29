@@ -46,10 +46,16 @@ pub(super) fn parse_integer(text: &[u8]) -> Option<i64> {
 
 pub(super) fn parse_time(text: &[u8]) -> Option<NaiveTime> {
     let text = std::str::from_utf8(text).ok()?.trim();
+    // Chrono discards digits beyond nanoseconds. Check the original fraction before parsing.
+    if let Some((_, fraction)) = text.split_once('.') {
+        if fraction.trim_end_matches('0').len() > 6 {
+            return None;
+        }
+    }
     NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
         .ok()
-        // Rejects leap seconds too, which do not fit a time of day.
-        .filter(|time| time.nanosecond() < 1_000_000_000 && time.nanosecond().is_multiple_of(1000))
+        // Leap seconds do not fit a time of day.
+        .filter(|time| time.nanosecond() < 1_000_000_000)
 }
 
 pub(super) fn date(value: &Date) -> Option<NaiveDate> {
@@ -123,7 +129,17 @@ mod tests {
             parse_time(b"23:59:59.999999"),
             NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999)
         );
-        for text in ["24:00:00", "-01:00:00", "23:59:60", "00:00:00.0000001"] {
+        assert_eq!(
+            parse_time(b"12:00:00.1234560000"),
+            parse_time(b"12:00:00.123456")
+        );
+        for text in [
+            "24:00:00",
+            "-01:00:00",
+            "23:59:60",
+            "00:00:00.0000001",
+            "12:00:00.1234560001",
+        ] {
             assert_eq!(parse_time(text.as_bytes()), None, "{text}");
         }
         let value = Timestamp {
