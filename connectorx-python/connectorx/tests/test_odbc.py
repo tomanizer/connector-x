@@ -167,6 +167,7 @@ def test_other_threads_run_during_driver_io(kind):
 
     thread = threading.Thread(target=tick)
     thread.start()
+    start = time.monotonic()
     try:
         if kind == "partition_sql":
             assert len(cx.partition_sql(url(), slow, "id", 2)) == 2
@@ -185,9 +186,14 @@ def test_other_threads_run_during_driver_io(kind):
         else:
             cx.read_sql(url(), slow, return_type=kind)
     finally:
+        end = time.monotonic()
         done.set()
         thread.join()
-    assert len(ticks) > 10
+    # A held GIL leaves a gap at least as long as pg_sleep(1), even if the
+    # thread ran before and after that call. Tick counts depend on host load.
+    times = [start, *(t for t in ticks if start < t < end), end]
+    assert end - start >= 1
+    assert max(b - a for a, b in zip(times, times[1:])) < 1
 
 
 def test_driver_messages_are_not_logged():
