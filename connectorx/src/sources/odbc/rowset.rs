@@ -2,10 +2,11 @@
 use odbc_api::{
     buffers::{AnyBuffer, AnySlice, BufferDesc, ColumnBuffer},
     handles::{CData, Statement, StatementRef},
-    sys::{SQLSetStmtAttr, SqlReturn, StatementAttribute, NULL_DATA},
-    Error, RowSetBuffer, TruncationInfo,
+    sys::{Date, SQLSetStmtAttr, SqlReturn, StatementAttribute, Timestamp, NULL_DATA},
+    Bit, Error, RowSetBuffer, TruncationInfo,
 };
 use std::{
+    mem::size_of,
     ops::{Deref, DerefMut},
     panic::{catch_unwind, AssertUnwindSafe},
 };
@@ -13,7 +14,6 @@ use std::{
 const ROW_SUCCESS: u16 = 0;
 const ROW_UPDATED: u16 = 2;
 const ROW_ADDED: u16 = 4;
-const ROW_SUCCESS_WITH_INFO: u16 = 6;
 
 /// Buffer for the rows of a fetch with the status of each row.
 ///
@@ -59,13 +59,12 @@ impl RowSet {
         let Some(statuses) = self.statuses.get(..self.num_rows()) else {
             return true;
         };
+        // SQL_ROW_SUCCESS_WITH_INFO can mean the driver discarded a fraction (01S07).
+        // BlockCursor does not expose the diagnostics needed to distinguish warnings.
         statuses.is_empty()
-            || statuses.iter().any(|&status| {
-                !matches!(
-                    status,
-                    ROW_SUCCESS | ROW_UPDATED | ROW_ADDED | ROW_SUCCESS_WITH_INFO
-                )
-            })
+            || statuses
+                .iter()
+                .any(|&status| !matches!(status, ROW_SUCCESS | ROW_UPDATED | ROW_ADDED))
     }
 }
 
@@ -112,13 +111,20 @@ unsafe impl RowSetBuffer for RowSet {
             .iter()
             .enumerate()
             .find_map(|(buffer_index, column)| {
-                let (capacity, unit) = match column {
-                    AnyBuffer::Text(c) => (c.max_len(), 1),
-                    AnyBuffer::WText(c) => (c.max_len(), 2),
-                    AnyBuffer::Binary(c) => (c.max_len(), 1),
+                let fixed = |bytes| (bytes, bytes, 1);
+                let (min, max, unit) = match column {
+                    AnyBuffer::Text(c) => (0, c.max_len(), 1),
+                    AnyBuffer::WText(c) => (0, c.max_len(), 2),
+                    AnyBuffer::Binary(c) => (0, c.max_len(), 1),
+                    AnyBuffer::NullableI64(_) => fixed(size_of::<i64>()),
+                    AnyBuffer::NullableF32(_) => fixed(size_of::<f32>()),
+                    AnyBuffer::NullableF64(_) => fixed(size_of::<f64>()),
+                    AnyBuffer::NullableBit(_) => fixed(size_of::<Bit>()),
+                    AnyBuffer::NullableDate(_) => fixed(size_of::<Date>()),
+                    AnyBuffer::NullableTimestamp(_) => fixed(size_of::<Timestamp>()),
                     _ => return None,
                 };
-                // SAFETY: Each variable-width AnyBuffer has one SQLLEN per slot.
+                // SAFETY: Each of the buffers matched above has one SQLLEN per slot.
                 // Read the raw counts before odbc-api interprets invalid negative lengths.
                 let lengths = unsafe {
                     std::slice::from_raw_parts(
@@ -133,7 +139,7 @@ unsafe impl RowSetBuffer for RowSet {
                         len != NULL_DATA
                             && (len < 0
                                 || !(len as usize).is_multiple_of(unit)
-                                || len as usize / unit > capacity)
+                                || !(min..=max).contains(&(len as usize / unit)))
                     })
                     .map(|len| TruncationInfo {
                         buffer_index,
@@ -215,6 +221,28 @@ mod tests {
             // SQL_ROW_DELETED, SQL_ROW_NOROW, SQL_ROW_ERROR
             rows.statuses[0] = status;
             assert!(rows.has_failed_row(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn a_warning_can_mean_fractional_truncation() {
+        let mut rows = RowSet::new(1, [BufferDesc::I64 { nullable: true }]).unwrap();
+        *rows.mut_num_fetch_rows() = 1;
+        rows.statuses[0] = 6; // SQL_ROW_SUCCESS_WITH_INFO, for example 01S07
+        assert!(rows.has_failed_row());
+    }
+
+    #[test]
+    fn fixed_values_must_fill_the_target_type() {
+        let mut rows = RowSet::new(1, [BufferDesc::I64 { nullable: true }]).unwrap();
+        *rows.mut_num_fetch_rows() = 1;
+        for len in [NULL_DATA, 8, 4, -4, 9] {
+            // SAFETY: Simulate the driver filling the one indicator slot just allocated.
+            unsafe { *rows.columns[0].mut_indicator_ptr() = len };
+            assert_eq!(
+                rows.find_truncation().is_none(),
+                matches!(len, NULL_DATA | 8)
+            );
         }
     }
 

@@ -136,8 +136,11 @@ PostgreSQL driver declares 255 characters for a `varchar` without a length.
 | `TIMESTAMP` | `Timestamp(us)` | `datetime64` |
 
 A missing or deleted row in a fetched block causes an error so that stale buffer
-contents cannot appear in the result. ConnectorX rejects partial UTF-16 code units
-and inconsistent lengths when a driver returns a value in several pieces.
+contents cannot appear in the result. A row warning can signal [loss of fractional
+digits](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetdata-function).
+ConnectorX rejects rows marked with a warning and fixed-size values that the
+driver reports as incomplete. It accepts a partial string or binary chunk only
+when more data follows. Partial UTF-16 code units and inconsistent lengths are errors.
 `replace_invalid_text` only handles encoding errors in complete data.
 A value that does not fit its type exactly
 is an error, as are decimals of more than 38 digits and

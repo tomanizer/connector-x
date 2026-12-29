@@ -29,10 +29,10 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use fehler::{throw, throws};
 use odbc_api::{
     buffers::{AnySlice, BufferDesc},
-    handles::{AsStatementRef, CDataMut, StatementRef},
+    handles::{AsStatementRef, StatementRef},
     parameter::{Binary, Text, WideText},
     sys::{Date, Timestamp},
-    Bit, BlockCursor, Cursor, Nullable, RowSetBuffer,
+    Bit, BlockCursor, Cursor, RowSetBuffer,
 };
 use std::sync::Arc;
 
@@ -360,16 +360,16 @@ impl OdbcSourceParser {
         match &mut *self.rows {
             Rows::Block(cursor) => match cursor.fetch()? {
                 Some(batch) => {
-                    if batch.has_failed_row() {
-                        throw!(anyhow!(
-                            "the ODBC driver could not read a row. Set fetch_size=1 to see its error code"
-                        ));
-                    }
                     // Drivers need not report this in another way.
                     if let Some(truncated) = batch.find_truncation() {
                         throw!(invalid_value(
                             &self.columns[truncated.buffer_index],
                             "the driver reported an invalid length or a value longer than declared. CAST it to a longer type or set fetch_size=1"
+                        ));
+                    }
+                    if batch.has_failed_row() {
+                        throw!(anyhow!(
+                            "the ODBC driver reported a failed row or a warning. Set fetch_size=1 to check individual values"
                         ));
                     }
                     for (i, (column, cells)) in self.columns.iter().zip(&mut self.cells).enumerate()
@@ -598,15 +598,7 @@ impl Cells {
         lossy: bool,
         scratch: &mut TextBuffers,
     ) -> usize {
-        fn get<T>(row: &mut StatementRef<'_>, i: u16) -> Result<Option<T>, OdbcSourceError>
-        where
-            T: Default,
-            Nullable<T>: CDataMut,
-        {
-            let mut value = Nullable::<T>::null();
-            value::get_data(row, i, &mut value)?;
-            Ok(value.into_opt())
-        }
+        use value::read_fixed as get;
         let invalid = |reason| invalid_value(column, reason);
         match (&mut *self, column.desc) {
             (Self::BigInt(v), _) => v.push(get(row, i)?),

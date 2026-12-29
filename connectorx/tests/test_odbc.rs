@@ -2,7 +2,7 @@
 //! The live tests need the database that `scripts/odbc_postgres.py` starts.
 
 use arrow::{
-    array::{AsArray, RecordBatch},
+    array::{Array, AsArray, RecordBatch},
     datatypes::Decimal128Type,
     util::display::array_value_to_string,
 };
@@ -353,6 +353,22 @@ fn values_longer_than_any_driver_buffer_are_complete() {
         }
         let text = batch.column(2).as_string::<i32>();
         assert!(text.value(0) == "y".repeat(9000) && batch.column(2).is_null(1));
+    }
+}
+
+#[test]
+fn binary_values_at_and_across_chunk_boundaries_are_exact() {
+    // psqlODBC can report truncation if the last binary chunk is an exact fit.
+    let sql = "select decode(repeat('ab', n), 'hex') from \
+               (values (0), (255), (256), (257), (65792), (65793)) t(n) order by n";
+    let url = format!("{}&fetch_size=1", fixture!());
+    let batches = table(&url, &[sql], &[]).unwrap();
+    assert_eq!(batches.len(), 1);
+    let data = batches[0].column(0).as_binary::<i64>();
+    assert_eq!(data.len(), 6);
+    for (i, n) in [0, 255, 256, 257, 65792, 65793].into_iter().enumerate() {
+        assert!(!data.is_null(i));
+        assert!(data.value(i) == vec![0xab; n]);
     }
 }
 
