@@ -1,8 +1,8 @@
 //! Wrappers around `odbc_api` that report failed rows and do not panic.
 use odbc_api::{
-    buffers::ColumnarAnyBuffer,
-    handles::{Statement, StatementRef},
-    sys::{SQLSetStmtAttr, SqlReturn, StatementAttribute},
+    buffers::{AnyBuffer, AnySlice, BufferDesc, ColumnBuffer},
+    handles::{CData, Statement, StatementRef},
+    sys::{SQLSetStmtAttr, SqlReturn, StatementAttribute, NULL_DATA},
     Error, RowSetBuffer, TruncationInfo,
 };
 use std::{
@@ -10,50 +10,81 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-// These statuses leave no usable data in the bound buffers.
-const ROW_DELETED: u16 = 1;
-const ROW_NOROW: u16 = 3;
-const ROW_ERROR: u16 = 5;
+const ROW_SUCCESS: u16 = 0;
+const ROW_UPDATED: u16 = 2;
+const ROW_ADDED: u16 = 4;
+const ROW_SUCCESS_WITH_INFO: u16 = 6;
 
 /// Buffer for the rows of a fetch with the status of each row.
 ///
 /// If only some of the rows fail, the fetch succeeds, and the values of those rows are whatever was
 /// in the buffer before. `odbc_api` does not look at the statuses.
 pub(super) struct RowSet {
-    pub buffer: ColumnarAnyBuffer,
+    // Keep the buffers themselves. The slice views round odd UTF-16 byte counts down.
+    columns: Vec<AnyBuffer>,
+    fetched: Box<usize>,
     statuses: Vec<u16>,
 }
 
 impl RowSet {
-    pub fn new(buffer: ColumnarAnyBuffer) -> Self {
-        let statuses = vec![0; buffer.row_array_size()];
-        Self { buffer, statuses }
+    pub fn new(
+        capacity: usize,
+        descs: impl IntoIterator<Item = BufferDesc>,
+    ) -> Result<Self, Error> {
+        let columns = descs
+            .into_iter()
+            .enumerate()
+            .map(|(i, desc)| {
+                AnyBuffer::try_from_desc(capacity, desc).map_err(|e| e.add_context(i as u16))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            columns,
+            fetched: Box::new(0),
+            statuses: vec![ROW_SUCCESS; capacity],
+        })
+    }
+
+    pub fn num_rows(&self) -> usize {
+        *self.fetched
+    }
+
+    pub fn column(&self, i: usize) -> AnySlice<'_> {
+        self.columns[i].view(self.num_rows())
     }
 
     /// Whether the driver failed to read any of the fetched rows.
     pub fn has_failed_row(&self) -> bool {
-        self.statuses[..self.buffer.num_rows()]
-            .iter()
-            .any(|&status| matches!(status, ROW_DELETED | ROW_NOROW | ROW_ERROR))
+        // EOF is SQL_NO_DATA, so a successful fetch must advance the cursor.
+        let Some(statuses) = self.statuses.get(..self.num_rows()) else {
+            return true;
+        };
+        statuses.is_empty()
+            || statuses.iter().any(|&status| {
+                !matches!(
+                    status,
+                    ROW_SUCCESS | ROW_UPDATED | ROW_ADDED | ROW_SUCCESS_WITH_INFO
+                )
+            })
     }
 }
 
-// SAFETY: `buffer` upholds the contract for the columns and the row count. `statuses` has an element
-// for every row, and moving `self` does not move them.
+// SAFETY: All columns and statuses have the same capacity. Their storage and the
+// boxed row count stay at fixed addresses for the lifetime of the bound buffer.
 unsafe impl RowSetBuffer for RowSet {
     fn bind_type(&self) -> usize {
-        self.buffer.bind_type()
+        0 // SQL_BIND_BY_COLUMN
     }
 
     fn row_array_size(&self) -> usize {
-        self.buffer.row_array_size()
+        self.statuses.len()
     }
 
     fn mut_num_fetch_rows(&mut self) -> &mut usize {
-        self.buffer.mut_num_fetch_rows()
+        &mut self.fetched
     }
 
-    unsafe fn bind_colmuns_to_cursor(&mut self, cursor: StatementRef<'_>) -> Result<(), Error> {
+    unsafe fn bind_colmuns_to_cursor(&mut self, mut cursor: StatementRef<'_>) -> Result<(), Error> {
         // SAFETY: the cursor is never unbound from this buffer, so the driver only writes to
         // `statuses` in fetches, which borrow it.
         let result = unsafe {
@@ -69,12 +100,46 @@ unsafe impl RowSetBuffer for RowSet {
                 function: "SQLSetStmtAttr",
             });
         }
-        // SAFETY: the caller upholds the same contract.
-        unsafe { self.buffer.bind_colmuns_to_cursor(cursor) }
+        for (i, column) in self.columns.iter_mut().enumerate() {
+            // SAFETY: The caller keeps these buffers bound to this cursor until unbind.
+            unsafe { cursor.bind_col(i as u16 + 1, column) }.into_result(&cursor)?;
+        }
+        Ok(())
     }
 
     fn find_truncation(&self) -> Option<TruncationInfo> {
-        self.buffer.find_truncation()
+        self.columns
+            .iter()
+            .enumerate()
+            .find_map(|(buffer_index, column)| {
+                let (capacity, unit) = match column {
+                    AnyBuffer::Text(c) => (c.max_len(), 1),
+                    AnyBuffer::WText(c) => (c.max_len(), 2),
+                    AnyBuffer::Binary(c) => (c.max_len(), 1),
+                    _ => return None,
+                };
+                // SAFETY: Each variable-width AnyBuffer has one SQLLEN per slot.
+                // Read the raw counts before odbc-api interprets invalid negative lengths.
+                let lengths = unsafe {
+                    std::slice::from_raw_parts(
+                        column.indicator_ptr(),
+                        self.num_rows().min(column.capacity()),
+                    )
+                };
+                lengths
+                    .iter()
+                    .copied()
+                    .find(|&len| {
+                        len != NULL_DATA
+                            && (len < 0
+                                || !(len as usize).is_multiple_of(unit)
+                                || len as usize / unit > capacity)
+                    })
+                    .map(|len| TruncationInfo {
+                        buffer_index,
+                        indicator: len.try_into().ok(),
+                    })
+            })
     }
 }
 
@@ -118,13 +183,13 @@ impl<T> Drop for Quiet<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use odbc_api::buffers::BufferDesc;
+    use odbc_api::handles::CDataMut;
 
     #[test]
     fn only_fetched_rows_can_have_failed() {
         let desc = BufferDesc::I64 { nullable: true };
-        let mut rows = RowSet::new(ColumnarAnyBuffer::try_from_descs(3, [desc]).unwrap());
-        rows.statuses[2] = ROW_ERROR;
+        let mut rows = RowSet::new(3, [desc]).unwrap();
+        rows.statuses[2] = 5; // SQL_ROW_ERROR
         *rows.mut_num_fetch_rows() = 2;
         assert!(!rows.has_failed_row());
         *rows.mut_num_fetch_rows() = 3;
@@ -132,14 +197,38 @@ mod tests {
     }
 
     #[test]
+    fn invalid_fetch_counts_cannot_reuse_or_overrun_the_buffer() {
+        let desc = BufferDesc::I64 { nullable: true };
+        let mut rows = RowSet::new(1, [desc]).unwrap();
+        for count in [2, 0] {
+            *rows.mut_num_fetch_rows() = count;
+            assert!(rows.has_failed_row());
+        }
+    }
+
+    #[test]
     fn deleted_or_missing_rows_must_not_reuse_previous_values() {
         let desc = BufferDesc::I64 { nullable: true };
-        let mut rows = RowSet::new(ColumnarAnyBuffer::try_from_descs(1, [desc]).unwrap());
+        let mut rows = RowSet::new(1, [desc]).unwrap();
         *rows.mut_num_fetch_rows() = 1;
-        for status in [1, 3, 5] {
+        for status in [1, 3, 5, u16::MAX] {
             // SQL_ROW_DELETED, SQL_ROW_NOROW, SQL_ROW_ERROR
             rows.statuses[0] = status;
             assert!(rows.has_failed_row(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn wide_text_requires_complete_code_units_within_the_bound_buffer() {
+        let mut rows = RowSet::new(1, [BufferDesc::WText { max_str_len: 2 }]).unwrap();
+        *rows.mut_num_fetch_rows() = 1;
+        for len in [NULL_DATA, 0, 2, 4, 3, 6, -4, -7] {
+            // SAFETY: Simulate the driver filling the one indicator slot just allocated.
+            unsafe { *rows.columns[0].mut_indicator_ptr() = len };
+            assert_eq!(
+                rows.find_truncation().is_none(),
+                matches!(len, NULL_DATA | 0 | 2 | 4)
+            );
         }
     }
 

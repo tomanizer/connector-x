@@ -8,7 +8,9 @@ opt-in build. The standard Python wheel does not link an ODBC driver manager.
 Install a driver manager and a database driver of the same architecture as
 your application. For example, on Ubuntu install `unixodbc-dev` and
 `odbc-postgresql`. On macOS install `unixodbc` and make its library directory
-visible to the linker. Windows provides the ODBC driver manager. ConnectorX
+visible to the linker. On Intel Macs, set `MACOSX_DEPLOYMENT_TARGET=10.15`
+or later before invoking maturin, as the release build does.
+Windows provides the ODBC driver manager. ConnectorX
 does not bundle drivers.
 
 From a source checkout, build the Python extension with the extra feature.
@@ -57,7 +59,9 @@ are also valid. Raw strings must start with `Driver=`, `DSN=`, `FileDSN=` or
 `Database=`. In a URL, an absolute database path needs a second slash, as in
 `odbc:////data/x.db?driver=SQLite3`. To combine a raw string with ConnectorX
 options, use a URL with a percent-encoded `odbc_connect` parameter instead of a
-driver or DSN. Use exactly one nonempty driver or DSN. A custom `server_key`
+driver or DSN. Use exactly one nonempty driver or DSN. For a DSN without
+a host, pass credentials through `ConnectionUrl` or the URL query parameters
+`UID` and `PWD`. A custom `server_key`
 must name a server attribute such as `Hostname`. It cannot replace the driver,
 DSN, database, port, credentials or a ConnectorX option.
 
@@ -65,10 +69,10 @@ Do not log connection strings. Errors contain only the codes of driver
 messages, as the messages can repeat credentials and values. Use only trusted
 driver names, paths and attributes.
 
-- Every return type works: pandas (the default), Arrow, Arrow streams and Polars. pandas is
-  converted from Arrow, so it requires PyArrow.
-- Each query runs once. The first one also supplies the column names and types, so it runs before
-  the others start.
+- pandas (the default), `arrow` and `arrow_stream` require PyArrow. Polars 1.3 or newer
+  and `arrow_c_stream` can read the Arrow data directly.
+- Each partition query runs once. The first one supplies the column names and types and
+  runs before the others start. Automatic range discovery issues a separate query.
 - A stream raises an error if a query fails partway. The end of a stream always means that it is
   complete.
 - `params`, `get_meta` and federated queries do not support ODBC.
@@ -132,7 +136,10 @@ PostgreSQL driver declares 255 characters for a `varchar` without a length.
 | `TIMESTAMP` | `Timestamp(us)` | `datetime64` |
 
 A missing or deleted row in a fetched block causes an error so that stale buffer
-contents cannot appear in the result. A value that does not fit its type exactly
+contents cannot appear in the result. ConnectorX rejects partial UTF-16 code units
+and inconsistent lengths when a driver returns a value in several pieces.
+`replace_invalid_text` only handles encoding errors in complete data.
+A value that does not fit its type exactly
 is an error, as are decimals of more than 38 digits and
 times more precise than microseconds, such as SQL Server's default `datetime2`. Cast those in the
 query.

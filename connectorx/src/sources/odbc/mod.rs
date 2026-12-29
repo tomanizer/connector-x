@@ -5,6 +5,7 @@ mod convert;
 mod errors;
 mod rowset;
 mod typesystem;
+mod value;
 
 pub use self::connection::odbc_conn_string;
 #[cfg(feature = "dst_arrow")]
@@ -27,11 +28,11 @@ use anyhow::anyhow;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use fehler::{throw, throws};
 use odbc_api::{
-    buffers::{AnySlice, BufferDesc, ColumnarAnyBuffer},
-    handles::CDataMut,
-    parameter::CElement,
+    buffers::{AnySlice, BufferDesc},
+    handles::{AsStatementRef, CDataMut, StatementRef},
+    parameter::{Binary, Text, WideText},
     sys::{Date, Timestamp},
-    Bit, BlockCursor, Cursor, CursorRow, Nullable, RowSetBuffer,
+    Bit, BlockCursor, Cursor, Nullable, RowSetBuffer,
 };
 use std::sync::Arc;
 
@@ -273,7 +274,13 @@ enum Rows {
     /// Many rows at a time, into buffers as large as the longest possible value.
     Block(BlockCursor<OdbcCursor, RowSet>),
     /// Value by value with `SQLGetData`, for columns without a useful maximum length.
-    Single(OdbcCursor),
+    Single(OdbcCursor, TextBuffers),
+}
+
+#[derive(Default)]
+struct TextBuffers {
+    narrow: Vec<u8>,
+    wide: Vec<u16>,
 }
 
 /// Parser of an [`OdbcSourcePartition`].
@@ -303,12 +310,11 @@ impl Rows {
             || row_bytes > MAX_FETCH_BYTES / 64
             || columns.iter().any(|c| c.unbounded)
         {
-            Rows::Single(cursor.into_inner())
+            Rows::Single(cursor.into_inner(), TextBuffers::default())
         } else {
             let capacity = fetch_size.min(MAX_FETCH_BYTES / row_bytes);
-            let buffer =
-                ColumnarAnyBuffer::try_from_descs(capacity, columns.iter().map(|c| c.desc))?;
-            Rows::Block(cursor.into_inner().bind_buffer(RowSet::new(buffer))?)
+            let buffer = RowSet::new(capacity, columns.iter().map(|c| c.desc))?;
+            Rows::Block(cursor.into_inner().bind_buffer(buffer)?)
         }
     }
 }
@@ -350,7 +356,6 @@ impl OdbcSourceParser {
         self.col = 0;
         self.cells.iter_mut().for_each(Cells::clear);
         let lossy = self.lossy;
-        let columns = self.columns.iter().zip(&mut self.cells);
 
         match &mut *self.rows {
             Rows::Block(cursor) => match cursor.fetch()? {
@@ -364,11 +369,11 @@ impl OdbcSourceParser {
                     if let Some(truncated) = batch.find_truncation() {
                         throw!(invalid_value(
                             &self.columns[truncated.buffer_index],
-                            "it is longer than the driver declared. CAST it to a longer type or set fetch_size=1"
+                            "the driver reported an invalid length or a value longer than declared. CAST it to a longer type or set fetch_size=1"
                         ));
                     }
-                    let batch = &batch.buffer;
-                    for (i, (column, cells)) in columns.enumerate() {
+                    for (i, (column, cells)) in self.columns.iter().zip(&mut self.cells).enumerate()
+                    {
                         cells
                             .extend(batch.column(i), column, lossy)
                             .map_err(|reason| invalid_value(column, reason))?;
@@ -377,16 +382,22 @@ impl OdbcSourceParser {
                 }
                 None => (0, true),
             },
-            Rows::Single(cursor) => {
-                let mut columns: Vec<_> = columns.collect();
-                let (mut n, mut bytes) = (0, 0);
+            Rows::Single(cursor, scratch) => {
+                let (mut n, mut bytes) = (0, 0usize);
                 while n < self.fetch_size && bytes < MAX_FETCH_BYTES {
-                    let mut row = match cursor.next_row()? {
-                        Some(row) => row,
-                        None => return (n, true),
-                    };
-                    for (i, (column, cells)) in columns.iter_mut().enumerate() {
-                        bytes += cells.push(&mut row, i as u16 + 1, column, lossy)?;
+                    if cursor.next_row()?.is_none() {
+                        return (n, true);
+                    }
+                    let mut row = cursor.as_stmt_ref();
+                    for (i, (column, cells)) in self.columns.iter().zip(&mut self.cells).enumerate()
+                    {
+                        bytes = bytes.saturating_add(cells.push(
+                            &mut row,
+                            i as u16 + 1,
+                            column,
+                            lossy,
+                            scratch,
+                        )?);
                     }
                     n += 1;
                 }
@@ -579,14 +590,21 @@ impl Cells {
 
     /// Read and append one value, and return its approximate size in bytes.
     #[throws(OdbcSourceError)]
-    fn push(&mut self, row: &mut CursorRow<'_>, i: u16, column: &Column, lossy: bool) -> usize {
-        fn get<T>(row: &mut CursorRow<'_>, i: u16) -> Result<Option<T>, odbc_api::Error>
+    fn push(
+        &mut self,
+        row: &mut StatementRef<'_>,
+        i: u16,
+        column: &Column,
+        lossy: bool,
+        scratch: &mut TextBuffers,
+    ) -> usize {
+        fn get<T>(row: &mut StatementRef<'_>, i: u16) -> Result<Option<T>, OdbcSourceError>
         where
             T: Default,
-            Nullable<T>: CElement + CDataMut,
+            Nullable<T>: CDataMut,
         {
             let mut value = Nullable::<T>::null();
-            row.get_data(i, &mut value)?;
+            value::get_data(row, i, &mut value)?;
             Ok(value.into_opt())
         }
         let invalid = |reason| invalid_value(column, reason);
@@ -607,20 +625,20 @@ impl Cells {
             ),
             (Self::Binary(v), _) => {
                 let mut bytes = vec![];
-                let value = row.get_binary(i, &mut bytes)?.then_some(bytes);
+                let value = value::read::<Binary>(row, i, &mut bytes)?.then_some(bytes);
                 let size = value.as_ref().map_or(0, Vec::len);
                 v.push(value);
                 return size;
             }
             (_, BufferDesc::WText { .. }) => {
-                let mut text = vec![];
-                let value = row.get_wide_text(i, &mut text)?.then_some(&text[..]);
+                let text = &mut scratch.wide;
+                let value = value::read::<WideText>(row, i, text)?.then_some(&text[..]);
                 self.push_wide(value, lossy).map_err(invalid)?;
                 return text.len() * 2;
             }
             _ => {
-                let mut text = vec![];
-                let value = row.get_text(i, &mut text)?.then_some(&text[..]);
+                let text = &mut scratch.narrow;
+                let value = value::read::<Text>(row, i, text)?.then_some(&text[..]);
                 self.push_text(value, column, lossy).map_err(invalid)?;
                 return text.len();
             }

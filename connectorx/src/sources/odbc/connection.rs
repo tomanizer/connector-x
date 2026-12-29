@@ -3,8 +3,10 @@ use super::{rowset::Quiet, typesystem::Column, OdbcSourceError};
 use crate::source_router::is_raw_conn_string;
 use anyhow::{anyhow, bail};
 use odbc_api::{
-    environment, handles::StatementConnection, ColumnDescription, Connection, ConnectionOptions,
-    Cursor, CursorImpl, ResultSetMetadata,
+    environment,
+    handles::{AsStatementRef, StatementConnection},
+    parameter::Text,
+    ColumnDescription, Connection, ConnectionOptions, Cursor, CursorImpl, ResultSetMetadata,
 };
 use std::{
     collections::HashSet,
@@ -316,13 +318,14 @@ impl Connector {
         pre_execution: &[String],
     ) -> Result<[Option<i64>; N], OdbcSourceError> {
         let mut cursor = self.execute(query, pre_execution)?;
-        let mut row = cursor
-            .next_row()?
-            .ok_or_else(|| anyhow!("ODBC aggregate query returned no row"))?;
+        if cursor.next_row()?.is_none() {
+            return Err(anyhow!("ODBC aggregate query returned no row").into());
+        }
+        let mut row = cursor.as_stmt_ref();
         let mut values = [None; N];
         let mut text = vec![];
         for (i, value) in values.iter_mut().enumerate() {
-            if row.get_text(i as u16 + 1, &mut text)? {
+            if super::value::read::<Text>(&mut row, i as u16 + 1, &mut text)? {
                 *value = Some(super::convert::parse_integer(&text).ok_or_else(|| {
                     anyhow!("ODBC count or partition bound is not an exact 64-bit integer")
                 })?);
