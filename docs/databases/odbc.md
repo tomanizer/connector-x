@@ -65,6 +65,12 @@ a host, pass credentials through `ConnectionUrl` or the URL query parameters
 must name a server attribute such as `Hostname`. It cannot replace the driver,
 DSN, database, port, credentials or a ConnectorX option.
 
+Percent-encode control characters and surrounding spaces in URL values.
+The driver-manager connection string, after decoding and ODBC escaping, must
+fit in 32,767 UTF-8 bytes on Unix or 32,767 UTF-16 code units on Windows.
+Drivers can impose smaller limits. Connection strings, SQL and pre-execution
+statements cannot contain NUL characters.
+
 Do not log connection strings. Errors contain only the codes of driver
 messages, as the messages can repeat credentials and values. Use only trusted
 driver names, paths and attributes.

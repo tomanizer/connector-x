@@ -89,6 +89,16 @@ def test_pandas_nullable_integer_and_decimal():
     assert frame.amount.tolist() == [Decimal("9" * 38)] * 2
 
 
+def test_odbc_input_limits_are_python_errors():
+    with pytest.raises(RuntimeError, match="SQLDriverConnect"):
+        cx.read_sql("DSN=fixture;Extra=" + "a" * 32768, "select 1", return_type="arrow")
+    for query, pre in [("select 1\0 + 2", None), ("select 1", "select 2\0 + 3")]:
+        with pytest.raises(RuntimeError, match="NUL"):
+            cx.read_sql(
+                url(), query, return_type="arrow_stream", pre_execution_query=pre
+            )
+
+
 def test_empty_results_have_column_types():
     import pyarrow as pa
 

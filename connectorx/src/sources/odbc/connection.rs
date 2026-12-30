@@ -1,10 +1,10 @@
 //! Connection strings, per-read options and statement execution.
 use super::{rowset::Quiet, typesystem::Column, OdbcSourceError};
-use crate::source_router::is_raw_conn_string;
+use crate::source_router::{is_raw_conn_string, validate_odbc_url};
 use anyhow::{anyhow, bail};
 use odbc_api::{
     environment,
-    handles::{AsStatementRef, StatementConnection},
+    handles::{AsStatementRef, SqlChar, StatementConnection},
     parameter::Text,
     ColumnDescription, Connection, ConnectionOptions, Cursor, CursorImpl, ResultSetMetadata,
 };
@@ -70,14 +70,32 @@ fn query_pairs(url: &Url) -> anyhow::Result<Pairs> {
 
 /// Convert an ODBC URL to a driver-manager connection string. The result can contain credentials.
 pub fn odbc_conn_string(conn: &str) -> Result<String, OdbcSourceError> {
-    if conn.contains('\0') {
-        return Err(anyhow!("ODBC connection strings cannot contain NUL").into());
+    Ok(connection_parts(conn)?.0)
+}
+
+// odbc-api converts lengths to signed ODBC integers with unwrap(). A wide call
+// counts UTF-16 code units, which can never outnumber the original UTF-8 bytes.
+fn too_long(text: &str, limit: usize) -> bool {
+    text.len() > limit
+        && (std::mem::size_of::<SqlChar>() == 1 || text.encode_utf16().count() > limit)
+}
+
+fn connection_parts(conn: &str) -> Result<(String, Pairs), OdbcSourceError> {
+    let (connection, pairs) = if is_raw_conn_string(conn) {
+        if conn.contains('\0') {
+            return Err(anyhow!("ODBC connection strings cannot contain NUL").into());
+        }
+        (conn.to_string(), vec![])
+    } else {
+        validate_odbc_url(conn)?;
+        let url = Url::parse(conn)?;
+        let pairs = query_pairs(&url)?;
+        (url_to_conn_string(&url, &pairs)?, pairs)
+    };
+    if too_long(&connection, i16::MAX as usize) {
+        return Err(anyhow!("ODBC connection string too long for SQLDriverConnect").into());
     }
-    if is_raw_conn_string(conn) {
-        return Ok(conn.to_string());
-    }
-    let url = Url::parse(conn)?;
-    Ok(url_to_conn_string(&url, &query_pairs(&url)?)?)
+    Ok((connection, pairs))
 }
 
 fn url_to_conn_string(url: &Url, pairs: &Pairs) -> anyhow::Result<String> {
@@ -203,11 +221,7 @@ pub(super) struct Opened {
 
 impl Connector {
     pub fn new(conn: &str) -> Result<Self, OdbcSourceError> {
-        let pairs = if is_raw_conn_string(conn) {
-            vec![]
-        } else {
-            query_pairs(&Url::parse(conn)?)?
-        };
+        let (conn, pairs) = connection_parts(conn)?;
         let number = |key: &str, max: usize| match get(&pairs, key).map(str::parse) {
             None => Ok(None),
             Some(Ok(n)) if (1..=max).contains(&n) => Ok(Some(n)),
@@ -220,7 +234,7 @@ impl Connector {
             Some(_) => Err(anyhow!("{key} must be true or false")),
         };
         Ok(Self {
-            conn: odbc_conn_string(conn)?,
+            conn,
             fetch_size: number("fetch_size", 65_536)?.unwrap_or(1024),
             replace_invalid_text: flag("replace_invalid_text")?,
             type_fallback_to_varchar: flag("type_fallback_to_varchar")?,
@@ -264,6 +278,16 @@ impl Connector {
         query: &str,
         pre_execution: &[String],
     ) -> Result<Quiet<OdbcCursor>, OdbcSourceError> {
+        // A driver can stop at NUL even when SQLExecDirect has an explicit length.
+        // Check every statement before any session setup can take effect.
+        for sql in std::iter::once(query).chain(pre_execution.iter().map(String::as_str)) {
+            if sql.contains('\0') {
+                return Err(anyhow!("ODBC SQL statements cannot contain NUL").into());
+            }
+            if too_long(sql, i32::MAX as usize) {
+                return Err(anyhow!("ODBC statement too long for SQLExecDirect").into());
+            }
+        }
         let connection = Quiet::new(environment()?.connect_with_connection_string(
             &self.conn,
             ConnectionOptions {

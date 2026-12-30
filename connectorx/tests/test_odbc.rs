@@ -175,6 +175,53 @@ fn ambiguous_or_unsafe_connections_are_rejected() {
 }
 
 #[test]
+fn driver_connect_checks_the_escaped_length_in_driver_units() {
+    let limit = i16::MAX as usize;
+    let prefix = "DSN=fixture;Extra=";
+    let exact = format!("{prefix}{}", "a".repeat(limit - prefix.len()));
+    assert_eq!(odbc_conn_string(&exact).unwrap(), exact);
+    let escaped = format!("odbc:///?dsn=fixture&Extra={}", "%7D".repeat(16_384));
+    for input in [format!("{exact}a"), escaped] {
+        let err = odbc_conn_string(&input).unwrap_err().to_string();
+        assert!(err.contains("SQLDriverConnect") && !err.contains("fixture"));
+        assert!(OdbcSource::new(&input, 1).is_err());
+    }
+    // One UTF-16 unit or three UTF-8 bytes per character.
+    let unicode = format!("{prefix}{}", "東".repeat(limit - prefix.len()));
+    assert_eq!(
+        odbc_conn_string(&unicode).is_ok(),
+        std::mem::size_of::<odbc_api::handles::SqlChar>() == 2
+    );
+}
+
+#[test]
+fn odbc_inputs_cannot_be_silently_shortened() {
+    for url in [
+        "odbc:///?dsn=fixture\0",
+        "odbc:///?dsn=fi\nxture",
+        "odbc:///?dsn=fixture\t",
+        "odbc:///?dsn=fixture ",
+    ] {
+        assert!(parse_source(url, None).is_err());
+        assert!(odbc_conn_string(url).is_err());
+    }
+    assert_eq!(
+        odbc_conn_string("odbc:///?dsn=fi%0Axture").unwrap(),
+        "DSN={fi\nxture};"
+    );
+    let url = "odbc:///?driver=ConnectorX-Nonexistent-Fixture-Driver";
+    // Reject the whole set of statements before even opening the connection.
+    for (query, pre) in [
+        ("select 1\0 + 2", vec![]),
+        ("select 1", vec!["select 2".into(), "select 3\0 + 4".into()]),
+    ] {
+        for read in [table::<&str>, stream::<&str>] {
+            assert!(read(url, &[query], &pre).unwrap_err().contains("NUL"));
+        }
+    }
+}
+
+#[test]
 fn options_are_validated_and_not_sent_to_the_driver() {
     let url = "odbc://h/db?driver=X&fetch_size=10&max_connections=3&login_timeout_secs=5\
                &query_timeout_secs=30&type_fallback_to_varchar=true&replace_invalid_text=false\

@@ -58,6 +58,17 @@ pub(crate) fn is_raw_conn_string(conn: &str) -> bool {
     })
 }
 
+/// The URL parser strips tabs, newlines and surrounding spaces before we see the attributes.
+pub(crate) fn validate_odbc_url(conn: &str) -> Result<()> {
+    if conn.starts_with(' ') || conn.ends_with(' ') || conn.bytes().any(|b| b.is_ascii_control()) {
+        return Err(anyhow!(
+            "ODBC URLs cannot contain control characters or surrounding spaces. Percent-encode attribute values"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl FromStr for SourceConn {
     type Err = ConnectorXError;
 
@@ -103,7 +114,10 @@ impl FromStr for SourceConn {
                 ))
             }
             "sqlite" => Ok(SourceConn::new(SourceType::SQLite, url, proto)),
-            "odbc" => Ok(SourceConn::new(SourceType::Odbc, url, proto)),
+            "odbc" => {
+                validate_odbc_url(&conn)?;
+                Ok(SourceConn::new(SourceType::Odbc, url, proto))
+            }
             "mysql" => Ok(SourceConn::new(SourceType::MySQL, url, proto)),
             "mssql" => Ok(SourceConn::new(SourceType::MsSQL, url, proto)),
             "oracle" => Ok(SourceConn::new(SourceType::Oracle, url, proto)),

@@ -84,7 +84,7 @@ fn words(sql: &str) -> Result<(Vec<(usize, &str)>, usize)> {
                 continue;
             }
             b')' => depth = depth.checked_sub(1).ok_or_else(unsupported)?,
-            b'$' | b'\\' | 0 => return Err(unsupported()),
+            b'$' | b'\\' => return Err(unsupported()),
             c if c.is_ascii_alphanumeric() || c == b'_' => {
                 while i < b.len()
                     && (b[i].is_ascii_alphanumeric()
@@ -135,6 +135,10 @@ fn identifier(col: &str) -> Result<()> {
 }
 
 fn split(sql: &str) -> Result<(&str, &str)> {
+    // The scanner skips quoted values and comments, which can contain NUL too.
+    if sql.contains('\0') {
+        return Err(unsupported());
+    }
     let sql = sql.trim();
     let (tokens, end) = words(sql)?;
     let is = |i: usize, k: &str| {
@@ -261,6 +265,8 @@ mod tests {
             "select 1 for update",
             "select 1 select 2",
             "select * from t with ur",
+            "select 'a\0b' as value",
+            "select 1; -- \0",
         ] {
             assert!(count_query(&CXQuery::naked(bad)).is_err(), "{bad}");
         }
