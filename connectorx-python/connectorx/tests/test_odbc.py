@@ -206,7 +206,10 @@ def test_other_threads_run_during_driver_io(kind):
     assert max(b - a for a, b in zip(times, times[1:])) < 1
 
 
-def test_driver_messages_are_not_logged():
+@pytest.mark.parametrize(
+    "rust_log", ["warn", "odbc_api::handles=warn", "odbc_api::handles::logging=warn"]
+)
+def test_driver_messages_are_not_logged(rust_log):
     import subprocess
     import sys
 
@@ -219,7 +222,7 @@ except RuntimeError as e:
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "RUST_LOG": "warn"},
+        env={**os.environ, "RUST_LOG": rust_log},
         capture_output=True,
         text=True,
         check=True,
