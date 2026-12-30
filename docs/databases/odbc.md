@@ -75,8 +75,10 @@ Do not log connection strings. Errors contain only the codes of driver
 messages, as the messages can repeat credentials and values. Use only trusted
 driver names, paths and attributes.
 
-- pandas (the default), `arrow` and `arrow_stream` require PyArrow. Polars 1.3 or newer
-  and `arrow_c_stream` can read the Arrow data directly.
+- pandas (the default), `arrow` and `arrow_stream` require PyArrow.
+  `return_type="polars"` reads the Arrow data directly with Polars 1.10 or newer
+  and uses PyArrow with older versions. Polars 1.3 through 1.9 can drop all but
+  the first batch if you pass an `arrow_c_stream` directly to `pl.DataFrame`.
 - Each partition query runs once. The first one supplies the column names and types and
   runs before the others start. Automatic range discovery issues a separate query.
 - A stream raises an error if a query fails partway. The end of a stream always means that it is

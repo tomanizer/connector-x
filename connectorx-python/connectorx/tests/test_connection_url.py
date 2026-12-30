@@ -227,8 +227,11 @@ def test_read_sql_without_a_connection_is_not_odbc(monkeypatch) -> None:
         cx.read_sql(None, "SELECT 1")
 
 
-@pytest.mark.parametrize("kind", ["pandas", "arrow", "arrow_stream"])
+@pytest.mark.parametrize("kind", ["pandas", "arrow", "arrow_stream", "polars"])
 def test_odbc_needs_pyarrow_before_running_the_query(monkeypatch, kind) -> None:
+    if kind == "polars":
+        # These versions accept a capsule but keep only its first batch.
+        monkeypatch.setattr(pytest.importorskip("polars"), "__version__", "1.9.0")
     monkeypatch.setitem(sys.modules, "pyarrow", None)
     monkeypatch.setattr(cx, "_read_sql", lambda *args, **kwargs: pytest.fail("ran"))
     with pytest.raises(ModuleNotFoundError, match="pyarrow"):

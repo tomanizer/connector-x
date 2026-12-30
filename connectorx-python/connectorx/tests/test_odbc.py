@@ -62,6 +62,10 @@ def test_arrow_pandas_polars():
         cx.read_sql(conn, EDGE, return_type="polars").to_dict(as_series=False)
         == expected
     )
+    # Keep both nonempty partitions even when the first partition is empty.
+    queries = [f"select * from ({EDGE}) as e where id = {i}" for i in (0, 2, 1)]
+    parts = cx.read_sql(conn, queries, return_type="polars")
+    assert parts.sort("id").to_dict(as_series=False) == expected
 
     frame = cx.read_sql(conn, EDGE, index_col="id")
     assert frame.index.name == "id"
