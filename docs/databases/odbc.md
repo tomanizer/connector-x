@@ -23,6 +23,8 @@ uv run maturin develop --uv --release --locked --features odbc
 
 Rust users can enable `src_odbc` and `dst_arrow` with the default `fptr`
 dispatcher. These features are separate from the Python `odbc` flag.
+Enabling `src_odbc` adds `SourceType::Odbc` to the Rust enum. Include that
+variant if you match every source explicitly.
 Construct the source with `OdbcSource::new("odbc:///?dsn=Warehouse&max_connections=2")`.
 Omit `max_connections` to allow one connection per partition.
 

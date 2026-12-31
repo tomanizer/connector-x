@@ -34,6 +34,7 @@ pub enum SourceType {
     /// `taos://`, `taosws://` or `taoswss://` (TDengine through taosAdapter).
     TDengine,
     /// `odbc://` or a raw driver-manager connection string.
+    #[cfg(feature = "src_odbc")]
     Odbc,
     /// Any other scheme.
     Unknown,
@@ -48,6 +49,21 @@ pub struct SourceConn {
     pub conn: Url,
     /// ConnectorX protocol to use, `binary` by default.
     pub proto: String,
+}
+
+// Keep exhaustive matches on SourceType working in builds without ODBC.
+fn odbc_source_type() -> Result<SourceType> {
+    #[cfg(feature = "src_odbc")]
+    {
+        Ok(SourceType::Odbc)
+    }
+    #[cfg(not(feature = "src_odbc"))]
+    {
+        Err(anyhow!(
+            "Source Odbc not supported. Build with `src_odbc` in Rust or `odbc` in Python."
+        )
+        .into())
+    }
 }
 
 /// Whether `conn` is a connection string for an ODBC driver manager rather than a URL.
@@ -96,9 +112,10 @@ impl FromStr for SourceConn {
 
     fn from_str(conn: &str) -> Result<SourceConn> {
         if is_raw_conn_string(conn) {
+            let ty = odbc_source_type()?;
             let mut url = Url::parse("odbc:///").expect("valid ODBC URL");
             url.query_pairs_mut().append_pair("odbc_connect", conn);
-            return Ok(SourceConn::new(SourceType::Odbc, url, "binary".to_string()));
+            return Ok(SourceConn::new(ty, url, "binary".to_string()));
         }
         let conn = protect_sqlite_dot_segments(conn);
         let conn = lift_postgres_empty_host(&conn);
@@ -148,8 +165,9 @@ impl FromStr for SourceConn {
             }
             "sqlite" => Ok(SourceConn::new(SourceType::SQLite, url, proto)),
             "odbc" => {
+                let ty = odbc_source_type()?;
                 validate_odbc_url(&conn)?;
-                Ok(SourceConn::new(SourceType::Odbc, url, proto))
+                Ok(SourceConn::new(ty, url, proto))
             }
             "mysql" => Ok(SourceConn::new(SourceType::MySQL, url, proto)),
             "mssql" => Ok(SourceConn::new(SourceType::MsSQL, url, proto)),
@@ -321,9 +339,23 @@ mod tests {
     use super::SourceConn;
     use std::convert::TryFrom;
 
+    #[cfg(not(feature = "src_odbc"))]
     #[test]
-    fn raw_odbc_strings_are_recognised_in_every_build() {
-        // So that a build without ODBC reports the missing source and not a malformed URL.
+    fn odbc_connections_explain_how_to_enable_the_source() {
+        for conn in [
+            "odbc:///?dsn=Warehouse",
+            "DSN=Warehouse;",
+            " driver={Warehouse};",
+        ] {
+            let err = SourceConn::try_from(conn).unwrap_err().to_string();
+            assert!(err.contains("src_odbc"), "{err}");
+            assert!(!err.contains("Warehouse"));
+        }
+    }
+
+    #[cfg(feature = "src_odbc")]
+    #[test]
+    fn raw_odbc_strings_are_recognised() {
         for raw in ["DSN=Warehouse;", " driver={X};Server=h"] {
             let source = SourceConn::try_from(raw).unwrap();
             assert!(matches!(source.ty, super::SourceType::Odbc), "{raw}");
