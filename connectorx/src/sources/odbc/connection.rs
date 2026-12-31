@@ -1,14 +1,23 @@
-//! Connection strings for an installed ODBC driver.
-use super::OdbcSourceError;
+//! Connection strings, per-read options and statement execution.
+use super::{rowset::Quiet, typesystem::Column, OdbcSourceError};
 use crate::constants::CONNECTORX_PROTOCOL;
-use crate::source_router::{is_raw_conn_string, validate_odbc_url};
+use crate::source_router::{check_odbc_protocol, is_raw_conn_string, validate_odbc_url};
 use anyhow::{anyhow, bail};
-use odbc_api::handles::SqlChar;
-use std::collections::HashSet;
+use odbc_api::{
+    environment,
+    handles::{AsStatementRef, SqlChar, StatementConnection},
+    parameter::Text,
+    ColumnDescription, Connection, ConnectionOptions, Cursor, CursorImpl, ResultSetMetadata,
+};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Condvar, Mutex, PoisonError},
+};
 use url::Url;
 use urlencoding::decode;
 
 type Pairs = Vec<(String, String)>;
+pub(super) type OdbcCursor = CursorImpl<StatementConnection<Connection<'static>>>;
 
 /// Query parameters that are for ConnectorX and are not passed to the driver.
 const OPTIONS: [&str; 7] = [
@@ -88,6 +97,26 @@ fn url_parts(url: &Url) -> Result<(String, Pairs), OdbcSourceError> {
 fn too_long(text: &str, limit: usize) -> bool {
     text.len() > limit
         && (std::mem::size_of::<SqlChar>() == 1 || text.encode_utf16().count() > limit)
+}
+
+/// Drivers can stop at NUL despite SQLExecDirect's explicit length. Check every
+/// statement before the first connection can run session setup.
+pub(super) fn validate_statements<'a>(
+    queries: impl IntoIterator<Item = &'a str>,
+    pre_execution: &'a [String],
+) -> Result<(), OdbcSourceError> {
+    for sql in queries
+        .into_iter()
+        .chain(pre_execution.iter().map(String::as_str))
+    {
+        if sql.contains('\0') {
+            return Err(anyhow!("ODBC SQL statements cannot contain NUL").into());
+        }
+        if too_long(sql, i32::MAX as usize) {
+            return Err(anyhow!("ODBC statement too long for SQLExecDirect").into());
+        }
+    }
+    Ok(())
 }
 
 fn check_length(connection: &str) -> anyhow::Result<()> {
@@ -209,4 +238,206 @@ fn push_attribute(conn: &mut String, key: &str, value: &str) {
         conn.push_str(value);
     }
     conn.push(';');
+}
+
+/// Everything needed to run a query of one read.
+pub(super) struct Connector {
+    conn: String,
+    pub fetch_size: usize,
+    pub replace_invalid_text: bool,
+    type_fallback_to_varchar: bool,
+    login_timeout_secs: Option<u32>,
+    query_timeout_secs: Option<usize>,
+    pub limit: Option<Arc<Limit>>,
+}
+
+/// A cursor and the metadata from that same execution.
+pub(super) struct Opened {
+    pub cursor: Quiet<OdbcCursor>,
+    pub columns: Vec<Column>,
+}
+
+impl Connector {
+    pub fn new(conn: &str) -> Result<Self, OdbcSourceError> {
+        Self::from_parts(connection_parts(conn)?)
+    }
+
+    pub fn from_url(url: &Url) -> Result<Self, OdbcSourceError> {
+        Self::from_parts(url_parts(url)?)
+    }
+
+    fn from_parts((conn, pairs): (String, Pairs)) -> Result<Self, OdbcSourceError> {
+        if let Some(protocol) = get(&pairs, CONNECTORX_PROTOCOL) {
+            check_odbc_protocol(protocol).map_err(anyhow::Error::from)?;
+        }
+        let number = |key: &str, max: usize| match get(&pairs, key).map(str::parse) {
+            None => Ok(None),
+            Some(Ok(n)) if (1..=max).contains(&n) => Ok(Some(n)),
+            Some(_) => Err(anyhow!("{key} must be an integer from 1 to {max}")),
+        };
+        let flag = |key: &str| match get(&pairs, key) {
+            None => Ok(false),
+            Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
+            Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => Ok(false),
+            Some(_) => Err(anyhow!("{key} must be true or false")),
+        };
+        Ok(Self {
+            conn,
+            fetch_size: number("fetch_size", 65_536)?.unwrap_or(1024),
+            replace_invalid_text: flag("replace_invalid_text")?,
+            type_fallback_to_varchar: flag("type_fallback_to_varchar")?,
+            login_timeout_secs: number("login_timeout_secs", i32::MAX as usize)?.map(|n| n as u32),
+            query_timeout_secs: number("query_timeout_secs", i32::MAX as usize)?,
+            limit: number("max_connections", usize::MAX)?.map(|n| {
+                Arc::new(Limit {
+                    max: n,
+                    used: Mutex::new(Ok(0)),
+                    released: Condvar::new(),
+                })
+            }),
+        })
+    }
+
+    /// Reserve a connection before opening a partition. A failed read wakes every waiter.
+    pub fn acquire(&self) -> Result<Permit, OdbcSourceError> {
+        if let Some(limit) = &self.limit {
+            let used = limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut used = limit
+                .released
+                .wait_while(used, |used| matches!(used, Ok(n) if *n == limit.max))
+                .unwrap_or_else(PoisonError::into_inner);
+            match &mut *used {
+                Ok(count) => *count += 1,
+                Err(reason) => return Err(anyhow!("{reason}").into()),
+            }
+        }
+        Ok(Permit(self.limit.clone()))
+    }
+
+    /// Open one of the partition queries validated together in `fetch_metadata`.
+    pub fn open(&self, query: &str, pre_execution: &[String]) -> Result<Opened, OdbcSourceError> {
+        let mut cursor = self.execute(query, pre_execution)?;
+        let columns = self.describe(&mut cursor)?;
+        Ok(Opened { cursor, columns })
+    }
+
+    /// Connect, run the pre-execution queries and then `query`.
+    fn execute(
+        &self,
+        query: &str,
+        pre_execution: &[String],
+    ) -> Result<Quiet<OdbcCursor>, OdbcSourceError> {
+        let connection = Quiet::new(environment()?.connect_with_connection_string(
+            &self.conn,
+            ConnectionOptions {
+                login_timeout_sec: self.login_timeout_secs,
+                ..Default::default()
+            },
+        )?);
+        for (i, sql) in pre_execution.iter().enumerate() {
+            connection
+                .execute(sql, (), self.query_timeout_secs)
+                .map_err(|e| anyhow!("pre_execution_query[{i}]: {}", OdbcSourceError::from(e)))?;
+        }
+        match connection
+            .into_inner()
+            .into_cursor(query, (), self.query_timeout_secs)
+        {
+            Ok(Some(cursor)) => Ok(Quiet::new(cursor)),
+            Ok(None) => Err(OdbcSourceError::NoResultSet),
+            Err(e) => {
+                drop(Quiet::new(e.previous));
+                Err(e.error.into())
+            }
+        }
+    }
+
+    fn describe(&self, cursor: &mut OdbcCursor) -> Result<Vec<Column>, OdbcSourceError> {
+        let n = u16::try_from(cursor.num_result_cols()?)
+            .map_err(|_| anyhow!("invalid ODBC column count"))?;
+        let mut columns = Vec::with_capacity(n.into());
+        // odbc-api retries SQLDescribeCol if the name does not fit.
+        let mut description = ColumnDescription::default();
+        description.name.reserve(64);
+        for i in 1..=n {
+            cursor.describe_col(i, &mut description)?;
+            let name = description
+                .name_to_string()
+                .map_err(|_| anyhow!("the name of ODBC column {i} is not valid Unicode"))?;
+            columns.push(Column::new(
+                name,
+                description.data_type,
+                || cursor.column_is_unsigned(i),
+                self.type_fallback_to_varchar,
+            )?);
+        }
+        Ok(columns)
+    }
+
+    /// Read `N` integers from the first row of `query`.
+    ///
+    /// This does not count towards `max_connections`: it would wait forever for a cursor that is
+    /// open but not being read yet.
+    pub fn integers<const N: usize>(
+        &self,
+        query: &str,
+        pre_execution: &[String],
+    ) -> Result<[Option<i64>; N], OdbcSourceError> {
+        validate_statements([query], pre_execution)?;
+        let mut cursor = self.execute(query, pre_execution)?;
+        if cursor.next_row()?.is_none() {
+            return Err(anyhow!("ODBC aggregate query returned no row").into());
+        }
+        let mut row = cursor.as_stmt_ref();
+        let mut values = [None; N];
+        let mut text = vec![];
+        for (i, value) in values.iter_mut().enumerate() {
+            if super::value::read::<Text>(&mut row, i as u16 + 1, &mut text)? {
+                *value = Some(super::convert::parse_integer(&text).ok_or_else(|| {
+                    anyhow!("ODBC count or partition bound is not an exact 64-bit integer")
+                })?);
+            }
+        }
+        Ok(values)
+    }
+}
+
+/// Counting semaphore for one read. Once it fails, return the original diagnostic
+/// to every waiter so that a racing partition cannot hide the cause of the failure.
+pub(crate) struct Limit {
+    pub max: usize,
+    used: Mutex<Result<usize, String>>,
+    released: Condvar,
+}
+
+impl Limit {
+    pub fn cancel(&self, reason: impl std::fmt::Display) {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.is_ok() {
+            *used = Err(reason.to_string());
+            self.released.notify_all();
+        }
+    }
+}
+
+pub(super) struct Permit(Option<Arc<Limit>>);
+
+impl Permit {
+    pub fn cancel(&self, reason: impl std::fmt::Display) {
+        if let Some(limit) = &self.0 {
+            limit.cancel(reason);
+        }
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Some(limit) = &self.0 {
+            let mut used = limit.used.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(count) = &mut *used {
+                *count -= 1;
+                limit.released.notify_one();
+            }
+        }
+    }
 }

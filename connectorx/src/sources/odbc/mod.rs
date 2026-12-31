@@ -3,7 +3,9 @@
 mod connection;
 mod convert;
 mod errors;
+mod rowset;
 mod typesystem;
+mod value;
 
 pub use self::connection::odbc_conn_string;
 pub use self::errors::OdbcSourceError;
