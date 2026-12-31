@@ -1,0 +1,84 @@
+name: Python read regressions
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  python:
+    if: github.repository == 'tomanizer/connector-x' && github.ref == 'refs/heads/ci/python-reads-20261231'
+    name: ${{ matrix.fix }} on Python 3.11
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fix: polars
+            revision: af48d109e3769f1a6d2fcfe1c587f8b1cb4f186c
+          - fix: pandas
+            revision: b3cb855644fba590eca038dd90997a96d678c794
+          - fix: waits
+            revision: b350726c4ca132cc5eea4fbc401908a87b4aefa3
+    env:
+      UV_PYTHON: "3.11"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RAYON_NUM_THREADS: "4"
+      REVISION: ${{ matrix.revision }}
+      FIX: ${{ matrix.fix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Verify the revision
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$REVISION"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the locked default Python extension
+        working-directory: connectorx-python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libkrb5-dev libclang-dev
+          uv sync --frozen
+          .venv/bin/maturin develop --uv --locked
+          git diff --exit-code
+      - name: Test SQLite and disposable PostgreSQL reads
+        working-directory: connectorx-python
+        shell: bash
+        run: |
+          export SQLITE_URL="sqlite://$RUNNER_TEMP/fixture.db"
+          check() {
+            .venv/bin/python -m pytest -q -rs "$@" | tee "$RUNNER_TEMP/results.log"
+            if grep -q '^SKIPPED ' "$RUNNER_TEMP/results.log"; then exit 1; fi
+          }
+          case "$FIX" in
+            polars)
+              uv pip install --python .venv/bin/python duckdb arro3-core nanoarrow
+              check connectorx/tests/test_polars.py connectorx/tests/test_arrow_c_stream.py
+              for version in 1.9.0 1.10.0; do
+                uv pip install --python .venv/bin/python "polars==$version"
+                check connectorx/tests/test_polars.py::test_polars_keeps_all_partitions \
+                  connectorx/tests/test_arrow_c_stream.py::test_without_pyarrow
+              done
+              ;;
+            pandas)
+              check connectorx/tests/test_read_sql_pandas.py connectorx/tests/test_postgres.py -k pre_execution
+              ;;
+            waits)
+              check connectorx/tests/test_arrow.py \
+                connectorx/tests/test_arrow_c_stream.py::test_consumed_once \
+                connectorx/tests/test_arrow_c_stream.py::test_empty_result_keeps_schema \
+                connectorx/tests/test_arrow_c_stream.py::test_postgres_partitioned \
+                connectorx/tests/test_arrow_c_stream.py::test_pyarrow_table \
+                connectorx/tests/test_arrow_c_stream.py::test_record_batch_reader_batches
+              ;;
+            *) exit 1 ;;
+          esac
