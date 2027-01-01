@@ -1,0 +1,6 @@
+879f327852da871a1f9d389ddf3cbcd909785d6a2c57664b577dd1734df1d638  scripts/m2/requirements.txt
+e95d74ba2bc3cc13676b845c3f7a70012225e0cafe99fa4a0d9bf2777ef53508  scripts/m2/compare.py
+a7c92fec83ce5472b1c7a50f88b006ed4807b61724d14aab8c85aebe730abb81  scripts/m2/study.sh
+af6347c532bae18fba75308e3a20eb576a6ae57e572f5adcc47aca56f4b79dcc  docs/fork/m2/manifest.json
+64a82d2c5a345b780663311f92bd00a8822935efe37f811d22df22b1789350fa  docs/fork/m2/build.txt
+4649ca16adbf9acd33f9d74e1cb4b1b85809b2498ac435bc499a7e5a75ce66a9  docs/fork/m2/raw.jsonl

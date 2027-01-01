@@ -1,0 +1,322 @@
+{
+  "python": "3.11.18",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "logical": 4,
+  "physical": 2,
+  "ram": 16760320000,
+  "image": "postgres@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811",
+  "seed": 20261219,
+  "postgres": 160016,
+  "batch": 4096,
+  "ddl": "CREATE TABLE bench AS SELECT i::integer AS id,\nCASE WHEN i%10=0 THEN i ELSE 0 END::integer AS bucket,\nrepeat('x',1024)::varchar(1024) AS payload FROM generate_series(0,524287) i",
+  "fixture_sha256": "e3bf4a559381574cdc718be8e06286597427e1b97470c588940a1c45f7f11496",
+  "code_sha256": "e95d74ba2bc3cc13676b845c3f7a70012225e0cafe99fa4a0d9bf2777ef53508",
+  "versions": {
+    "arrow-odbc": "10.7.1",
+    "pyodbc": "5.3.0",
+    "psycopg": "3.3.10",
+    "pyarrow": "26.0.1",
+    "pandas": "3.1.2",
+    "numpy": "2.4.6",
+    "polars": "2.2.0",
+    "psutil": "7.2.2"
+  },
+  "plans": {
+    "524288-1": [
+      [
+        {
+          "Plan": {
+            "Node Type": "Seq Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.0,
+            "Total Cost": 85429.16,
+            "Plan Rows": 524258,
+            "Plan Width": 524,
+            "Filter": "((id >= 0) AND (id < 524288))"
+          }
+        }
+      ]
+    ],
+    "65536-2": [
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 5827.72,
+            "Plan Rows": 32532,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 0) AND (id < 32768))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 6085.8,
+            "Plan Rows": 33975,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 32768) AND (id < 65536))"
+          }
+        }
+      ]
+    ],
+    "65536-8": [
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1434.25,
+            "Plan Rows": 7993,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 0) AND (id < 8192))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1392.0,
+            "Plan Rows": 7743,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 8192) AND (id < 16384))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1469.97,
+            "Plan Rows": 8182,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 16384) AND (id < 24576))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1546.77,
+            "Plan Rows": 8614,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 24576) AND (id < 32768))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1387.25,
+            "Plan Rows": 7713,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 32768) AND (id < 40960))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1563.2,
+            "Plan Rows": 8711,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 40960) AND (id < 49152))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1523.25,
+            "Plan Rows": 8473,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 49152) AND (id < 57344))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 1628.37,
+            "Plan Rows": 9078,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 57344) AND (id < 65536))"
+          }
+        }
+      ]
+    ],
+    "65536-4": [
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 2822.82,
+            "Plan Rows": 15736,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 0) AND (id < 16384))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 3012.3,
+            "Plan Rows": 16795,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 16384) AND (id < 32768))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 2946.0,
+            "Plan Rows": 16423,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 32768) AND (id < 49152))"
+          }
+        }
+      ],
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 3147.2,
+            "Plan Rows": 17551,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 49152) AND (id < 65536))"
+          }
+        }
+      ]
+    ],
+    "65536-1": [
+      [
+        {
+          "Plan": {
+            "Node Type": "Index Scan",
+            "Parallel Aware": false,
+            "Async Capable": false,
+            "Scan Direction": "Forward",
+            "Index Name": "bench_pkey",
+            "Relation Name": "bench",
+            "Alias": "bench",
+            "Startup Cost": 0.42,
+            "Total Cost": 11906.07,
+            "Plan Rows": 66506,
+            "Plan Width": 154,
+            "Index Cond": "((id >= 0) AND (id < 65536))"
+          }
+        }
+      ]
+    ]
+  }
+}

@@ -3,7 +3,8 @@
 This is an experimental downstream of [SFU ConnectorX](https://github.com/sfu-db/connector-x).
 The question for this project is whether an Arrow-oriented reader can deliver
 correct, bounded extraction from enterprise ODBC systems at a sustainable
-maintenance cost. The decision comes after M2.
+maintenance cost. [M2 results and the proposed decision](m2/results.md)
+are ready for review. The fork maintainer retains the decision.
 
 ## Where to start
 
@@ -20,7 +21,9 @@ maintenance cost. The decision comes after M2.
 Read the [M1 qualification record](m1.md) for the tested revisions,
 environment, limits and temporary advisory exceptions. The M1 fixtures
 were authorised for disposable hosted Linux runners on 18 December.
-Approval to merge into main is a separate decision.
+[PR #149](https://github.com/tomanizer/connector-x/pull/149) promoted M1
+to main at `52d98e9f33`. M2 evidence on review branches has a separate
+approval boundary.
 
 The following table describes **historical M0 behavior** before the ports.
 
