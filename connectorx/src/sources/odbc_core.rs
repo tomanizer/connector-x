@@ -1730,6 +1730,64 @@ pub(crate) struct OdbcMetadata<T> {
     pub(crate) data_types: Vec<DataType>,
 }
 
+// Preallocate so the statement timeout applies before SQLPrepare as well as
+// SQLNumResultCols and SQLDescribeCol. Connection::prepare allocates internally.
+fn describe_prepared(
+    connection: &Connection<'_>,
+    query: &str,
+    timeout: Option<usize>,
+) -> Result<Option<Vec<odbc_api::ColumnDescription>>, odbc_api::Error> {
+    use odbc_api::handles::{AsStatementRef, SqlText, Statement};
+    let mut stmt = connection.preallocate()?;
+    if let Some(seconds) = timeout {
+        stmt.set_query_timeout_sec(seconds)?;
+    }
+    let mut handle = stmt.as_stmt_ref();
+    probe_columns(
+        &mut handle,
+        |s| {
+            s.prepare(&SqlText::new(query))
+                .into_result_without_logging(s)
+        },
+        |s| s.num_result_cols().into_result_without_logging(s),
+        |s, i| {
+            let mut col = odbc_api::ColumnDescription::default();
+            s.describe_col(i, &mut col).into_result_without_logging(s)?;
+            Ok(col)
+        },
+    )
+}
+
+fn probe_columns<S, C>(
+    stmt: &mut S,
+    prepare: impl FnOnce(&mut S) -> Result<(), odbc_api::Error>,
+    count: impl FnOnce(&mut S) -> Result<i16, odbc_api::Error>,
+    mut describe: impl FnMut(&mut S, u16) -> Result<C, odbc_api::Error>,
+) -> Result<Option<Vec<C>>, odbc_api::Error> {
+    let attempt = || {
+        prepare(stmt)?;
+        let n = count(stmt)?;
+        if n <= 0 {
+            return Ok(None);
+        }
+        (1..=n as u16)
+            .map(|i| describe(stmt, i))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    };
+    match attempt() {
+        Err(e) if is_odbc_timeout_error(&e) => Err(e),
+        Err(_) | Ok(None) => {
+            log::debug!("ODBC metadata: execute fallback");
+            Ok(None)
+        }
+        Ok(cols) => {
+            log::debug!("ODBC metadata: prepared description");
+            Ok(cols)
+        }
+    }
+}
+
 pub(crate) fn fetch_metadata_with_data_types<T, E, F>(
     source_name: &'static str,
     conn: &str,
@@ -1746,13 +1804,43 @@ where
     F: Fn(DataType, Nullability, &str) -> Result<T, E>,
 {
     let _connection_permit = connection_limiter.acquire();
-    let mut cursor = execute_query_with_pre_execution::<E>(
+    let connection = connect::<E>(source_name, conn, execution_options)?;
+    execute_pre_execution_queries::<E>(
         source_name,
-        conn,
-        query,
+        &connection,
         execution_options,
         pre_execution_queries,
     )?;
+    match describe_prepared(&connection, query, execution_options.query_timeout_secs) {
+        Ok(Some(cols)) => {
+            return build_metadata(
+                cols.len(),
+                default_max_len,
+                map_type,
+                cols.into_iter().map(|col| {
+                    let name = col
+                        .name_to_string()
+                        .map_err(|_| anyhow!("invalid ODBC column name"))?;
+                    Ok((name, col.data_type, col.nullability))
+                }),
+            );
+        }
+        Err(error) => {
+            if let Some(seconds) = execution_options.query_timeout_secs {
+                if is_odbc_timeout_error(&error) {
+                    return Err(E::query_timeout(
+                        source_name,
+                        query.to_owned(),
+                        seconds,
+                        odbc_error_message(&error),
+                    ));
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(None) => {}
+    }
+    let mut cursor = execute_cursor::<E>(source_name, connection, query, execution_options)?;
     fetch_metadata_from_cursor::<T, E, F>(&mut cursor, default_max_len, map_type)
 }
 
@@ -1777,28 +1865,50 @@ where
             ncols
         )
     })?;
-    let mut names = Vec::with_capacity(ncols as usize);
-    let mut schema = Vec::with_capacity(ncols as usize);
-    let mut buffer_max_lens = Vec::with_capacity(ncols as usize);
-    let mut data_types = Vec::with_capacity(ncols as usize);
-    for col in 1..=ncols {
-        let column_name = cursor.col_name(col)?;
-        let data_type = cursor.col_data_type(col)?;
-        // IBM CLI can return the timestamp display width for SQL_DESC_PRECISION.
-        // SQLDescribeCol provides the fractional digits and nullability for this
-        // same cursor, without executing a separate metadata query. Do not
-        // clamp a real high-precision timestamp to fit Arrow microseconds.
-        let (data_type, nullability) =
-            if matches!(data_type, DataType::Timestamp { precision: 19.. }) {
-                let mut description = odbc_api::ColumnDescription::default();
-                cursor.describe_col(col, &mut description)?;
-                if !matches!(description.data_type, DataType::Timestamp { .. }) {
-                    return Err(anyhow!("inconsistent ODBC timestamp metadata").into());
-                }
-                (description.data_type, description.nullability)
-            } else {
-                (data_type, cursor.col_nullability(col)?)
-            };
+    build_metadata(
+        ncols as usize,
+        default_max_len,
+        map_type,
+        (1..=ncols).map(|col| {
+            let column_name = cursor.col_name(col)?;
+            let data_type = cursor.col_data_type(col)?;
+            // IBM CLI can return the timestamp display width for SQL_DESC_PRECISION.
+            // SQLDescribeCol provides the fractional digits and nullability for this
+            // same cursor, without executing a separate metadata query. Do not
+            // clamp a real high-precision timestamp to fit Arrow microseconds.
+            let (data_type, nullability) =
+                if matches!(data_type, DataType::Timestamp { precision: 19.. }) {
+                    let mut description = odbc_api::ColumnDescription::default();
+                    cursor.describe_col(col, &mut description)?;
+                    if !matches!(description.data_type, DataType::Timestamp { .. }) {
+                        return Err(anyhow!("inconsistent ODBC timestamp metadata").into());
+                    }
+                    (description.data_type, description.nullability)
+                } else {
+                    (data_type, cursor.col_nullability(col)?)
+                };
+            Ok((column_name, data_type, nullability))
+        }),
+    )
+}
+
+fn build_metadata<T, E, F>(
+    ncols: usize,
+    default_max_len: usize,
+    map_type: F,
+    columns: impl Iterator<Item = Result<(String, DataType, Nullability), E>>,
+) -> Result<OdbcMetadata<T>, E>
+where
+    E: OdbcCoreError,
+    T: OdbcTypePolicy,
+    F: Fn(DataType, Nullability, &str) -> Result<T, E>,
+{
+    let mut names = Vec::with_capacity(ncols);
+    let mut schema = Vec::with_capacity(ncols);
+    let mut buffer_max_lens = Vec::with_capacity(ncols);
+    let mut data_types = Vec::with_capacity(ncols);
+    for col in columns {
+        let (column_name, data_type, nullability) = col?;
         let ty = map_type(data_type, nullability, &column_name)?;
         buffer_max_lens.push(ty.buffer_max_len(data_type, default_max_len));
         schema.push(ty);
@@ -3012,6 +3122,49 @@ mod tests {
     fn execution_options_reject_zero_timeouts() {
         assert!(OdbcExecutionOptions::new(Some(0), None).is_err());
         assert!(OdbcExecutionOptions::new(None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn incomplete_prepared_metadata_requests_fallback() {
+        let unsupported = || odbc_api::Error::NoDiagnostics {
+            function: "unsupported",
+        };
+        for stage in 0..=5 {
+            let cols = probe_columns(
+                &mut (),
+                |_| {
+                    if stage == 0 {
+                        Err(unsupported())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| match stage {
+                    1 => Err(unsupported()),
+                    2 => Ok(0),
+                    3 => Ok(-1),
+                    _ => Ok(2),
+                },
+                |_, i| {
+                    if stage == 4 && i == 2 {
+                        Err(unsupported())
+                    } else {
+                        Ok(i)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(cols, (stage == 5).then(|| vec![1, 2]));
+        }
+        assert!(probe_columns(
+            &mut (),
+            |_| Err(odbc_api::Error::NoDiagnostics {
+                function: "HYT00 timeout"
+            }),
+            |_| Ok(1),
+            |_, i| Ok(i)
+        )
+        .is_err());
     }
 
     #[test]
