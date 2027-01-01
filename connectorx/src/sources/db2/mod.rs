@@ -413,9 +413,9 @@ pub(crate) fn db2_get_arrow(
 ) -> OutResult<ArrowDestination> {
     let options = Db2Options::from_env();
     validate_db2_options(&options)?;
-    let optimized_queries = db2_union_all_queries(queries);
-    let queries = optimized_queries.as_deref().unwrap_or(queries);
     let params = url_query_pairs(conn)?;
+    let optimized_queries = db2_partition_plan(&params, queries)?;
+    let queries = optimized_queries.as_deref().unwrap_or(queries);
     let conn_str = db2_conn_string(&conn[..])?;
     let unknown_type_fallback_to_varchar = options.unknown_type_fallback_to_varchar;
     let profile_config = Db2ProfileConfig::from_env_and_params(Some(&params))?;
@@ -459,7 +459,8 @@ pub(crate) fn db2_record_batch_iter(
     pre_execution_queries: Option<&[String]>,
 ) -> OutResult<Box<dyn RecordBatchIterator>> {
     let options = Db2Options::from_env();
-    let optimized_queries = db2_union_all_queries(queries);
+    let params = url_query_pairs(conn)?;
+    let optimized_queries = db2_partition_plan(&params, queries)?;
     let queries = optimized_queries.as_deref().unwrap_or(queries);
     odbc_core::validate_batch_and_buffer_limits(
         Db2TypeSystem::source_name(),
@@ -468,7 +469,6 @@ pub(crate) fn db2_record_batch_iter(
         Db2TypeSystem::max_str_len_env(),
         options.max_str_len,
     )?;
-    let params = url_query_pairs(conn)?;
     let conn_str = db2_conn_string(&conn[..])?;
     let unknown_type_fallback_to_varchar = options.unknown_type_fallback_to_varchar;
     let profile_config = Db2ProfileConfig::from_env_and_params(Some(&params))?;
@@ -503,6 +503,19 @@ pub(crate) fn db2_record_batch_iter(
 
 odbc_core::impl_odbc_arrow_policy!(Db2TypeSystem);
 
+#[cfg(any(feature = "dst_arrow", test))]
+fn db2_partition_plan(
+    params: &[(String, String)],
+    queries: &[CXQuery<String>],
+) -> anyhow::Result<Option<Vec<CXQuery<String>>>> {
+    match param_value(params, "db2_partition_mode") {
+        None | Some("parallel") => Ok(None),
+        Some("union") => Ok(db2_union_all_queries(queries)),
+        Some(_) => Err(anyhow!("db2_partition_mode must be parallel or union")),
+    }
+}
+
+#[cfg(any(feature = "dst_arrow", test))]
 fn db2_union_all_queries(queries: &[CXQuery<String>]) -> Option<Vec<CXQuery<String>>> {
     if queries.len() <= 1
         || queries
@@ -575,6 +588,7 @@ pub fn db2_conn_string(conn: &str) -> String {
     }
     for (key, value) in &params {
         if !is_connector_option_key(key)
+            && !key.eq_ignore_ascii_case("db2_partition_mode")
             && !is_db2_profile_option_key(key)
             && !key.eq_ignore_ascii_case("driver")
             && !key.eq_ignore_ascii_case("protocol")
@@ -697,6 +711,39 @@ mod tests {
             source.profile_config().replication_key_columns,
             vec!["IBMREPKEY1".to_string(), "IBMREPKEY2".to_string()]
         );
+    }
+
+    #[test]
+    fn partition_mode_is_connector_only() {
+        let url = "db2://localhost/test";
+        let opt = format!("{url}?Db2_Partition_Mode=union");
+        assert_eq!(
+            db2_conn_string(url).unwrap(),
+            db2_conn_string(&opt).unwrap()
+        );
+    }
+
+    #[test]
+    fn partition_mode_requires_safe_opt_in() {
+        let mode = |v: &str| vec![("db2_partition_mode".to_owned(), v.to_owned())];
+        let queries = vec![CXQuery::Naked("select id from t".to_owned()); 2];
+        assert!(db2_partition_plan(&[], &queries).unwrap().is_none());
+        assert!(db2_partition_plan(&mode("parallel"), &queries)
+            .unwrap()
+            .is_none());
+        assert!(db2_partition_plan(&mode("union"), &queries)
+            .unwrap()
+            .is_some());
+        assert!(db2_partition_plan(&mode("other"), &queries).is_err());
+        for sql in [
+            "with q as (select id from t) select id from q",
+            "select id from t with ur",
+        ] {
+            let guarded = [queries[0].clone(), CXQuery::Naked(sql.to_owned())];
+            assert!(db2_partition_plan(&mode("union"), &guarded)
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]
