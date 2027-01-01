@@ -1,0 +1,60 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: x86_64-unknown-linux-gnu
+release: 1.100.1
+LLVM version: 23.1.5
+odbc-postgresql:amd64	1:16.00.0000-1
+unixodbc-dev:amd64	2.3.12-1ubuntu0.24.04.1
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              AMD EPYC 7763 64-Core Processor
+28.0.4
+879f327852da871a1f9d389ddf3cbcd909785d6a2c57664b577dd1734df1d638  scripts/m2/requirements.txt
+e95d74ba2bc3cc13676b845c3f7a70012225e0cafe99fa4a0d9bf2777ef53508  scripts/m2/compare.py
+a7c92fec83ce5472b1c7a50f88b006ed4807b61724d14aab8c85aebe730abb81  scripts/m2/study.sh
+fork 52d98e9f339f20f10a5ad3c160e9504085c41c66
+22d1b982b8796aa0f8f7f203a779bd62fa8b25c6dd0292ce1a145613d6290d4a  Cargo.lock
+12485a91a21f25993b826a63d47c9f9d9171f7007324ebe4184b2cb2b3e74643  connectorx-python/Cargo.lock
+ad18961efc0ea68906ab00bc3f03509c4855d12b521db3c4f6ca8d43ebee566d  connectorx-0.4.7a1-cp311-cp311-linux_x86_64.whl
+Name: connectorx
+Version: 0.4.7a1
+License: MIT
+Requires-Python: >=3.10
+ 0x0000000000000001 (NEEDED)             Shared library: [libodbc.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgssapi_krb5.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libz.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]
+prepare 38f266178142d57ecdfcaf812c8d5cc48c5890b6
+22d1b982b8796aa0f8f7f203a779bd62fa8b25c6dd0292ce1a145613d6290d4a  Cargo.lock
+12485a91a21f25993b826a63d47c9f9d9171f7007324ebe4184b2cb2b3e74643  connectorx-python/Cargo.lock
+5727d2e1a290c0a6fbdf02cb9f5c70bf05f3b268bc37bfdea254254095b66755  connectorx-0.4.7a1-cp311-cp311-linux_x86_64.whl
+Name: connectorx
+Version: 0.4.7a1
+License: MIT
+Requires-Python: >=3.10
+ 0x0000000000000001 (NEEDED)             Shared library: [libodbc.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgssapi_krb5.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libz.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]
+upstream 9d670fad3a41220224a6bfdc59f194c8a8b0a364
+624d9c042a79699094e5c3252f00137b89780e15958bb1e28e714c9247a321b3  Cargo.lock
+e5899c62e27a13ad3ae7d3337072eb5c664e94faa7941e5c8d8badb2e436a6d2  connectorx-python/Cargo.lock
+3a1437087b2b687886b160a31b5a1c8bcdde48eb6bb0cd819c4084af4dcaee78  connectorx-0.4.7a1-cp311-cp311-linux_x86_64.whl
+Name: connectorx
+Version: 0.4.7a1
+License: MIT
+Requires-Python: >=3.11
+ 0x0000000000000001 (NEEDED)             Shared library: [libgssapi_krb5.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libz.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]

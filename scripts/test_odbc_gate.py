@@ -1,7 +1,9 @@
 """The gate must distinguish executed coverage from an empty or skipped suite."""
 import contextlib
+from hashlib import sha256
 import io
 import os
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -47,8 +49,67 @@ class GateTests(unittest.TestCase):
                 odbc_gate.vendor_metrics(invalid, "db2")
         self.assertEqual(odbc_gate.vendor_metrics("private\n" + valid, "db2"), valid)
 
+    def test_vendor_results_are_mandatory_and_exact(self):
+        for db, n in (("db2", 9), ("sybase", 11)):
+            v1 = [f"M2_ALT {db} {client} " + "P"*n
+                  for client in ("pyodbc", "arrow_odbc", "polars_odbc")]
+            v2 = [f"M2_MIG {db} {route} PPPPPP" for route in
+                  ("dedicated", "generic", "arrow311", "rows311", "arrow310", "rows310")]
+            if db == "db2":
+                v2 += [x.replace("M2_MIG", "M2_RANGE") for x in v2]
+            else:
+                v2 += ["M2_GUARD sybase dedicated invalid", "M2_GUARD sybase generic ambiguous"]
+            seed = Path(__file__).with_name(f"odbc_{db}.sql")
+            summary = (f"M2_V1 {db} {sha256(seed.read_bytes()).hexdigest()} "
+                       f"total={8*n} failed=0 skipped=0")
+            evidence = "\n".join([summary] + v1 + v2)
+            odbc_gate.require_evidence(evidence, db)
+            if db == "sybase":
+                odbc_gate.require_evidence(evidence.replace("invalid", "exact"), db)
+                for defect in ("timeout", "invalid", "ambiguous secret"):
+                    with self.assertRaises(SystemExit):
+                        odbc_gate.require_evidence(evidence.replace("ambiguous", defect), db)
+            for bad in (evidence.replace(v1[0], ""), evidence + "\n" + v2[0],
+                        evidence.replace(summary, ""), evidence + "\n" + summary,
+                        evidence.replace("failed=0", "failed=1"), evidence.replace("skipped=0", "skipped=1"),
+                        evidence.replace("total=", "total=0"), evidence.replace(summary.split()[2], "f"*64),
+                        evidence + f"\nM2_FAIL {db} generic empty arrow read",
+                        evidence.replace(v2[-1], ""), evidence.replace("PP", "PV", 1),
+                        evidence.replace("generic PPP", "generic RPP"),
+                        evidence.replace("PPPPPP\nM2_", "PPPPPL\nM2_")):
+                with self.subTest(db=db), self.assertRaises(SystemExit):
+                    odbc_gate.require_evidence(bad, db)
+
     def test_manual_smoke_reports_filters(self):
         self.assertIn("filtered 5", self.check(filtered=5, selected=("test_a", "test_b")))
+
+    def test_hosted_vendor_job_cannot_fall_back_to_rust_only(self):
+        # A lost GITHUB_ENV export must not turn the required wheel checks off.
+        rust_only = subprocess.CompletedProcess(
+            [], 0, "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+        for backend in ("db2", "sybase"):
+            features = f"src_{backend} dst_arrow fptr src_odbc"
+            for env in ({"GITHUB_ACTIONS": "true"},
+                        {"GITHUB_ACTIONS": "true", "CONNECTORX_VENDOR_PYTHON": "python"},
+                        {"GITHUB_ACTIONS": "true", "CONNECTORX_ALT_310": "python3.10"}):
+                with (self.subTest(backend=backend, env=env), patch.dict(os.environ, env, clear=True),
+                      patch.object(subprocess, "run", return_value=rust_only) as launch):
+                    with self.assertRaisesRegex(SystemExit, "both installed probe interpreters"):
+                        odbc_gate.run("test_odbc_route_compare", features, 2, True)
+                    launch.assert_not_called()
+
+            hosted = {"GITHUB_ACTIONS": "true", "CONNECTORX_VENDOR_PYTHON": "python",
+                      "CONNECTORX_ALT_310": "python3.10"}
+            with (patch.dict(os.environ, hosted, clear=True),
+                  patch.object(subprocess, "run", return_value=rust_only),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(SystemExit, "ConnectorX qualification")):
+                odbc_gate.run("test_odbc_route_compare", features, 2, True)
+
+            # A developer can still run the local Rust-only test target.
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                    subprocess, "run", return_value=rust_only), contextlib.redirect_stdout(io.StringIO()):
+                odbc_gate.run("test_odbc_route_compare", features, 2, True)
 
 
 if __name__ == "__main__":

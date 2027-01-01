@@ -10,7 +10,10 @@ pandas results through Arrow.
 **Before use**, review the [fork guide and compatibility matrix](docs/fork/index.md).
 The [M1 record](docs/fork/m1.md) covers the exact builds, decimal and
 binary regressions, SQL restrictions and memory limits. Validate your
-driver and workload before use. M2 remains gated on M1 approval. Historical PostgreSQL results below apply to upstream workloads.
+driver and workload before use. [M1 is on main](https://github.com/tomanizer/connector-x/pull/149).
+The [M2 comparison](docs/fork/m2/results.md) and
+[proposed decision](docs/fork/decisions.md) are under review. The
+historical PostgreSQL results below apply to upstream workloads.
 
 - [Build and verify an internal wheel](docs/fork/operations.md) · [Driver setup](docs/databases/odbc.md)
 - [Reconciliation plan](docs/fork/reconciliation.md) · [Evaluation protocol](docs/fork/evaluation.md)

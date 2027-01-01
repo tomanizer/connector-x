@@ -1,13 +1,14 @@
 """Check the installed wheel against the isolated Rust testcontainer, never a configured server."""
 from contextlib import closing
 import gc
+import runpy
 import os
 from pathlib import Path
 import resource
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from decimal import Decimal
 
 import connectorx as cx
@@ -113,7 +114,22 @@ def check(vendor, url):
         def sessions():
             return cursor.execute(count).fetchone()[0] - baseline
 
+        migration = runpy.run_path(str(Path(__file__).parent / "m2/migration.py"))
+        # FreeTDS keeps the observer's SELECT active after fetchone().
+        with closing(pyodbc.connect(os.environ[vendor.upper() + "_ODBC_CONN"],
+                                    autocommit=True, timeout=10)) as setup:
+            setup.timeout = 30
+            with closing(setup.cursor()) as seed_cursor:
+                migration["seed"](seed_cursor, vendor)
+        wait_empty(sessions, time.monotonic())
+        migration["qualify"](vendor)
+        wait_empty(sessions, time.monotonic())
         check_values(url, vendor)
+        generic = "odbc:///?odbc_connect=" + quote(os.environ[vendor.upper()+"_ODBC_CONN"], safe="")
+        oracle = runpy.run_path(str(Path(__file__).parent / "m2/oracle.py"))
+        oracle["qualify"](vendor, {"generic": generic, "dedicated": url})
+        oracle["baseline"](vendor, os.environ[vendor.upper()+"_ODBC_CONN"])
+        gc.collect()
         wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
         # Keep the observer in autocommit. FreeTDS cannot switch modes
@@ -155,9 +171,11 @@ if __name__ == "__main__":
         while trace.tb_next is not None and trace.tb_next.tb_frame.f_code.co_filename == __file__:
             trace = trace.tb_next
         print(f"Vendor probe failed at line {trace.tb_lineno}", file=sys.stderr)
+        if trace.tb_next and Path(trace.tb_next.tb_frame.f_code.co_filename).name == "migration.py":
+            print(f"M2 site fixture {trace.tb_next.tb_lineno}", file=sys.stderr)
         if isinstance(error, pyodbc.Error) and error.args:
             print(f"Observer SQLSTATE {error.args[0][:5]}", file=sys.stderr)
-        if isinstance(error, subprocess.CalledProcessError):
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             import re
             for number in re.findall(r"Vendor probe failed at line (\d+)", error.stderr):
                 print(f"Vendor probe failed at line {number}", file=sys.stderr)
