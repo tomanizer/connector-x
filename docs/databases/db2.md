@@ -1,6 +1,6 @@
 # IBM Db2
 
-> **Experimental fork.** Eligible multi-query Arrow and Arrow Stream reads combine partitions into one UNION ALL on a single connection. Validate CTE and isolation clause semantics. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
+> **Experimental fork.** Partitioned Arrow and Arrow Stream reads use bounded parallel connections by default. Validate CTE and isolation clause semantics. Wide decimals require independent verification. See the [compatibility matrix](../fork/index.md).
 
 ## Protocol
 
@@ -63,7 +63,7 @@ Additional URL query parameters are appended to the ODBC connection string, so s
 
 `max_connections=N`, `login_timeout_secs=N`, `query_timeout_secs=N`, and `lob_strategy=bounded|piecewise` are also ConnectorX-only URL options. `login_timeout_secs` configures the ODBC login timeout, and `query_timeout_secs` configures the statement timeout used for metadata, row-count, partition-range, and data-fetch queries. Both timeout values must be positive integers in seconds. Driver support varies, but standard ODBC timeout diagnostics are returned as typed ConnectorX timeout errors.
 
-Db2 URL query parameter names are decoded and matched case-insensitively. Duplicate query parameter names are rejected with an error instead of using first-wins or last-wins behavior. First-class Db2 URL parameters are `driver`, `protocol`, `replace_invalid_utf16`, `replace_invalid_utf8`, `max_connections`, `login_timeout_secs`, `query_timeout_secs`, `lob_strategy`, `db2_profile`, and `replication_key_columns`; other non-duplicate parameters are passed through to the Db2 ODBC driver connection string. `db2_profile` and `replication_key_columns` are ConnectorX-only planning/diagnostic options and are not passed to the Db2 ODBC driver.
+Db2 URL query parameter names are decoded and matched case-insensitively. Duplicate query parameter names are rejected with an error instead of using first-wins or last-wins behavior. First-class Db2 URL parameters are `db2_partition_mode`, `driver`, `protocol`, `replace_invalid_utf16`, `replace_invalid_utf8`, `max_connections`, `login_timeout_secs`, `query_timeout_secs`, `lob_strategy`, `db2_profile`, and `replication_key_columns`; other non-duplicate parameters are passed through to the Db2 ODBC driver connection string. `db2_profile` and `replication_key_columns` are ConnectorX-only planning/diagnostic options and are not passed to the Db2 ODBC driver.
 
 ## Dedicated Versus Generic ODBC Route
 
@@ -149,6 +149,18 @@ Db2 narrow text buffers are decoded as UTF-8 and wide-character buffers are deco
 See the ODBC-family type matrix in `docs/databases/odbc.md` for the shared runtime mapping, strict unknown-type handling, fallback opt-in, and truncation behavior.
 
 ## Query Wrapping And Partitioning
+
+For Arrow tables and streams, the default `db2_partition_mode=parallel`
+retains one data query per partition, subject to `max_connections` and
+the eight-session ceiling. Metadata and automatic range discovery may
+issue separate queries. Use a stable snapshot. Row order across partitions
+is unspecified.
+
+Append `&db2_partition_mode=union` to a URL with existing options to request
+a single UNION ALL cursor for compatible projections. A CTE or trailing
+isolation clause keeps the queries separate. Single statements and the
+non-Arrow dispatcher are unchanged. This option is local to ConnectorX.
+Use `max_connections=1` to bound sessions even when union is ineligible.
 
 ConnectorX generates DB2 SQL for row counts, partition min/max ranges, and partition predicates by using the shared SQL wrapper with `sqlparser`'s `GenericDialect`. The DB2 test suite covers these generated shapes:
 

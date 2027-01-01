@@ -50,10 +50,7 @@ def check_readers(url, vendor, sessions):
     table = "RISK_SCHEMA.RISK_RESULTS" if vendor == "db2" else "dbo.cx_odbc_partition_edge"
     query = (f"select cast('x' as varchar(1000)) as payload "
              f"from {table} a, {table} b, {table} c, {table} d")
-    # Trailing isolation clauses must remain separate on Db2. Otherwise
-    # its UNION ALL optimisation deliberately uses just one connection.
-    suffix = " with ur" if vendor == "db2" else ""
-    query += suffix
+    # Exercise eligible statements so an implicit union would fail the session check.
     reader = cx.read_sql(url + "&max_connections=16&query_timeout_secs=10",
                          [query] * 16, return_type="arrow_stream", batch_size=16)
     deadline = time.monotonic() + 15
@@ -69,7 +66,7 @@ def check_readers(url, vendor, sessions):
     gc.collect()
     drop = wait_empty(sessions, start)
 
-    reader = cx.read_sql(url + "&max_connections=1", ["select id from cx_odbc_edge" + suffix,
+    reader = cx.read_sql(url + "&max_connections=1", ["select id from cx_odbc_edge",
                          "select id from cx_missing_fixture"], return_type="arrow_stream", batch_size=1)
     start = time.monotonic()
     try:
@@ -81,6 +78,59 @@ def check_readers(url, vendor, sessions):
     del reader
     gc.collect()
     return drop, wait_empty(sessions, start)
+
+
+def partition_envelope(url, mode, count):
+    # Six rows in each synthetic dimension. The same projected value repeats
+    # exactly 6**4 times per part. No ordering assumption across partitions.
+    table = "RISK_SCHEMA.RISK_RESULTS"
+    parts = [f"select {i} as part, cast('x' as varchar(64)) as payload "
+             f"from {table} a, {table} b, {table} c, {table} d" for i in range(count)]
+    conn = url + f"&db2_partition_mode={mode}&max_connections={count}&query_timeout_secs=15"
+    start = time.monotonic()
+    reader = cx.read_sql(conn, parts, return_type="arrow_stream", batch_size=32)
+    # A paused consumer fills the bounded queue, keeping the sessions observable.
+    print("ready", flush=True)
+    if sys.stdin.readline().strip() != "drain":
+        raise AssertionError("missing observer")
+    frequencies = [0]*count
+    for batch in reader:
+        for key, text in zip(*[column.to_pylist() for column in batch.columns], strict=True):
+            assert type(key) is int and 0 <= key < count and text == "x"
+            frequencies[key] += 1
+    assert frequencies == [6**4]*count
+    elapsed = time.monotonic() - start
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # Includes the pause. Keep per-mode measurements on this runner only.
+    assert 0 < elapsed < 30 and 0 < peak <= 384*1024
+    print("complete", flush=True)
+
+
+def observe_modes(sessions):
+    import selectors
+
+    for count in (1, 2, 4, 8):
+        for mode in ("parallel", "union"):
+            expected = count if mode == "parallel" else 1
+            with subprocess.Popen([sys.executable, "-I", __file__, "db2", mode, str(count)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True) as proc:
+                try:
+                    with selectors.DefaultSelector() as events:
+                        events.register(proc.stdout, selectors.EVENT_READ)
+                        assert events.select(30) and proc.stdout.readline().strip() == "ready"
+                    deadline = time.monotonic() + 10
+                    while sessions() < expected:
+                        assert time.monotonic() < deadline
+                        time.sleep(0.02)
+                    time.sleep(0.15)
+                    assert sessions() == expected
+                    stdout, _ = proc.communicate("drain\n", timeout=30)
+                    assert proc.returncode == 0 and stdout.strip() == "complete"
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                wait_empty(sessions, time.monotonic())
 
 
 def blocked_read(url, vendor):
@@ -132,6 +182,18 @@ def check(vendor, url):
         gc.collect()
         wait_empty(sessions, time.monotonic())
         drop, worker = check_readers(url, vendor, sessions)
+        if vendor == "db2":
+            for prefix, table in [("", "cx_odbc_edge"), ("with q as (select id from cx_odbc_edge) ", "q")]:
+                parts = [f"{prefix}select id from {table} where id <= 2",
+                         f"{prefix}select id from {table} where id = 1"]
+                for option in ("", "&db2_partition_mode=parallel", "&db2_partition_mode=union"):
+                    for kind in ("arrow", "arrow_stream"):
+                        result = cx.read_sql(url + option, parts, return_type=kind)
+                        if kind == "arrow_stream":
+                            result = result.read_all()
+                        assert sorted(result.column(0).to_pylist()) == [1, 1, 2]
+                        wait_empty(sessions, time.monotonic())
+            observe_modes(sessions)
         # Keep the observer in autocommit. FreeTDS cannot switch modes
         # while the session counter still has an active result.
         with closing(pyodbc.connect(os.environ[vendor.upper() + "_ODBC_CONN"],
@@ -164,6 +226,9 @@ if __name__ == "__main__":
         assert urlsplit(fixture).hostname in ("127.0.0.1", "localhost", "::1")
         if sys.argv[2:] == ["blocked"]:
             blocked_read(fixture, backend)
+        elif backend == "db2" and len(sys.argv) == 4:
+            assert sys.argv[2] in ("parallel", "union") and sys.argv[3] in ("1", "2", "4", "8")
+            partition_envelope(fixture, sys.argv[2], int(sys.argv[3]))
         else:
             check(backend, fixture)
     except Exception as error:
